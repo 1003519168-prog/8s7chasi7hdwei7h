@@ -14,7 +14,15 @@ jobs:
       - name: Generate Native Android IME & Build APK
         run: |
           set -e
-          mkdir -p app/src/main/java/com/omniboard/ime app/src/main/res/xml gradle/wrapper
+          mkdir -p app/src/main/java/com/omniboard/ime app/src/main/res/xml
+
+          # 0. Point Gradle explicitly to pre-installed Android SDK & configure properties
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
 
           # 1. settings.gradle & root build.gradle
           cat << 'EOF' > settings.gradle
@@ -42,7 +50,7 @@ jobs:
           }
           EOF
 
-          # 2. app/build.gradle (Zero external dependencies - uses pure Android SDK)
+          # 2. app/build.gradle
           cat << 'EOF' > app/build.gradle
           plugins {
               id 'com.android.application'
@@ -74,7 +82,7 @@ jobs:
               android:supportsSwitchingToNextInputMethod="true" />
           EOF
 
-          # 4. AndroidManifest.xml (Headless trigger + System Keyboard Service)
+          # 4. AndroidManifest.xml
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -109,7 +117,7 @@ jobs:
           </manifest>
           EOF
 
-          # 5. SetupActivity.java (Opens Android Keyboard Settings/Picker & closes immediately)
+          # 5. SetupActivity.java
           cat << 'EOF' > app/src/main/java/com/omniboard/ime/SetupActivity.java
           package com.omniboard.ime;
 
@@ -145,7 +153,7 @@ jobs:
           }
           EOF
 
-          # 6. OmniBoardService.java (Complete Native Hybrid Keyboard: 8-Way Swipes + UnicodePad + U+ Search + 6 Layouts + Inline Settings)
+          # 6. OmniBoardService.java
           cat << 'EOF' > app/src/main/java/com/omniboard/ime/OmniBoardService.java
           package com.omniboard.ime;
 
@@ -179,13 +187,11 @@ jobs:
               }
 
               class OmniBoardView extends View {
-                  // Modes: 0 = Keyboard, 1 = UnicodePad + U+ Hex, 2 = Inline Settings
                   private int mode = 0;
                   private boolean shifted = false;
                   private boolean capsLock = false;
                   private long lastShiftTap = 0;
 
-                  // Config
                   private int kbHeightDp = 280;
                   private float swipeThresholdDp = 20f;
                   private int hapticMs = 15;
@@ -193,7 +199,6 @@ jobs:
                   private List<String> enabledLangs = new ArrayList<>(Arrays.asList("EN", "HE", "BS", "CYR", "GR", "SCI"));
                   private String activeLang = "EN";
 
-                  // Unicode Browser State
                   private int selectedBlockIdx = 0;
                   private String hexQuery = "";
                   private float uniScrollY = 0f;
@@ -202,11 +207,9 @@ jobs:
                   private List<String> favorites = new ArrayList<>(Arrays.asList("★", "✓", "→", "₪", "€", "λ", "π", "∞", "∫", "≈", "≠", "≤", "≥", "√", "¯\\_(ツ)_/¯"));
                   private List<String> recents = new ArrayList<>();
 
-                  // Active Touch Tracking
                   private int activeRow = -1, activeCol = -1, activeZone = 0;
                   private float startX = 0f, startY = 0f;
 
-                  // Paints
                   private final Paint bgPaint = new Paint();
                   private final Paint keyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
                   private final Paint keyPressedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -221,7 +224,6 @@ jobs:
                   private final Vibrator vibrator;
                   private final float density;
 
-                  // Zone offsets: [0:Center, 1:NW, 2:N, 3:NE, 4:W, 5:E, 6:SW, 7:S, 8:SE]
                   private final float[][] ZONE_POS = {
                       {0.50f, 0.54f}, {0.18f, 0.24f}, {0.50f, 0.22f}, {0.82f, 0.24f},
                       {0.15f, 0.54f}, {0.85f, 0.54f}, {0.18f, 0.84f}, {0.50f, 0.86f}, {0.82f, 0.84f}
@@ -380,7 +382,6 @@ jobs:
                       float tbH = getToolbarHeight();
                       c.drawRect(0, 0, w, h, bgPaint);
 
-                      // Top Navigation Bar (Always accessible inside keyboard - Family Link safe)
                       String[] navItems = {"🌐 " + activeLang, "Ω Unicode", "←", "→", "📋", "⚙"};
                       float navW = w / navItems.length;
                       float pad = 3f * density;
@@ -447,7 +448,6 @@ jobs:
                       float pad = 4f * density;
                       barTextPaint.setTextSize(12f * density);
 
-                      // Block Switcher Button + Hex Query Display + Clear Button
                       RectF blockBtn = new RectF(pad, topOffset + pad, w * 0.48f, topOffset + ctrlH);
                       c.drawRoundRect(blockBtn, 6f * density, 6f * density, barPaint);
                       String bTitle = hexQuery.isEmpty() ? ("▾ " + UNI_BLOCKS[selectedBlockIdx][0]) : ("Hex: U+" + hexQuery);
@@ -461,7 +461,6 @@ jobs:
                       c.drawRoundRect(clrBtn, 6f * density, 6f * density, keyShiftPaint);
                       c.drawText("CLR", clrBtn.centerX(), clrBtn.centerY() + 4f * density, barTextPaint);
 
-                      // Built-in Hex Keypad Strip (0-9 A-F) so U+ hex works with zero external keyboard!
                       float hexBarTop = topOffset + ctrlH + 2f * density;
                       float hexBarH = 30f * density;
                       String hexChars = "0123456789ABCDEF";
@@ -472,7 +471,6 @@ jobs:
                           c.drawText(String.valueOf(hexChars.charAt(i)), hr.centerX(), hr.centerY() + 4f * density, barTextPaint);
                       }
 
-                      // Character Grid
                       float gridTop = hexBarTop + hexBarH + 4f * density;
                       c.save();
                       c.clipRect(0, gridTop, w, h);
@@ -503,7 +501,6 @@ jobs:
                               if (baseCp > 0 && baseCp <= 0x10FFFF) {
                                   res.add(new String(Character.toChars(baseCp)));
                               }
-                              // Also show block prefix matches if 1-3 hex digits entered
                               if (hexQuery.length() <= 3) {
                                   int prefixStart = baseCp << 4;
                                   for (int i = 0; i < 16; i++) {
@@ -530,7 +527,6 @@ jobs:
                       float rowH = 36f * density;
                       barTextPaint.setTextSize(12.5f * density);
 
-                      // Row 1: Language Toggles
                       String[] allCodes = {"EN", "HE", "BS", "CYR", "GR", "SCI"};
                       float lw = w / allCodes.length;
                       for (int i = 0; i < allCodes.length; i++) {
@@ -541,15 +537,12 @@ jobs:
                           c.drawText((on ? "✓ " : "") + LANG_NAMES.get(code), r.centerX(), r.centerY() + 4f * density, barTextPaint);
                       }
 
-                      // Row 2: Height - / +
                       float y2 = topOffset + rowH + pad * 2;
                       drawStepperRow(c, w, y2, rowH, "Height: " + kbHeightDp + "dp");
 
-                      // Row 3: Swipe Sensitivity - / +
                       float y3 = y2 + rowH + pad;
                       drawStepperRow(c, w, y3, rowH, "Swipe Dist: " + (int) swipeThresholdDp + "dp");
 
-                      // Row 4: Sublabels Toggle & Done Button
                       float y4 = y3 + rowH + pad;
                       RectF subBtn = new RectF(pad, y4, w * 0.55f, y4 + rowH);
                       c.drawRoundRect(subBtn, 6f * density, 6f * density, showSublabels ? keyPressedPaint : keyPaint);
@@ -597,7 +590,6 @@ jobs:
                       float tbH = getToolbarHeight();
 
                       if (ev.getAction() == MotionEvent.ACTION_DOWN) {
-                          // Top Toolbar Tap
                           if (y < tbH) {
                               int idx = (int) (x / (w / 6f));
                               vibrate();
@@ -875,9 +867,8 @@ jobs:
           }
           EOF
 
-          # 7. Compile APK using Gradle
-          gradle wrapper --gradle-version 8.5
-          ./gradlew assembleDebug
+          # 7. Compile APK directly with pre-installed Gradle
+          gradle assembleDebug --stacktrace
 
       - name: Upload OmniBoard APK
         uses: actions/upload-artifact@v4
