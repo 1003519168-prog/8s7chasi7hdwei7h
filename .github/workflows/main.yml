@@ -4,20 +4,23 @@ on: [push, workflow_dispatch]
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    container:
-      image: barichello/godot-ci:4.3
     steps:
-      - name: Generate OmniBoard & Build APK
+      - name: Download Godot 4.3 & Build OmniBoard APK
         run: |
           set -e
-          # Ensure unzip and python3 exist
-          which unzip >/dev/null 2>&1 || (apt-get update && apt-get install -y unzip python3 curl)
+          mkdir -p /tmp/godot_bin /tmp/templates
+          curl -sL "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip" -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot_bin
+          chmod +x /tmp/godot_bin/Godot_v4.3-stable_linux.x86_64
+          GODOT_BIN="/tmp/godot_bin/Godot_v4.3-stable_linux.x86_64"
 
-          # Locate Godot binary (fixes exit code 127)
-          GODOT_BIN=$(which godot 2>/dev/null || which godot4 2>/dev/null || find / -maxdepth 4 -type f -executable -name "godot*" 2>/dev/null | head -n 1)
-          echo "Found Godot at: $GODOT_BIN"
+          curl -sL "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz" -o /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/templates
 
-          # Download Noto fonts so Hebrew, Greek, Bosnian & Math render cleanly
+          # Generate debug keystore for signing APK
+          keytool -genkey -v -keystore /tmp/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+          # Download Noto fonts (Latin, Hebrew, Math)
           mkdir -p fonts
           curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf" -o fonts/NotoSans.ttf || true
           curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansHebrew/NotoSansHebrew-Regular.ttf" -o fonts/NotoSansHebrew.ttf || true
@@ -715,11 +718,9 @@ jobs:
           		_preview_input.caret_column = clamp(_preview_input.caret_column + delta, 0, _preview_input.text.length())
           EOF
 
-          # 4. Find android_source.zip and install Android Build Template
-          SRC_ZIP=$(find /root -name "android_source.zip" 2>/dev/null | head -n 1)
-          echo "Found android_source.zip at: $SRC_ZIP"
+          # 4. Install Android Build Template from downloaded templates & Inject Java IME Service
           mkdir -p android/build
-          unzip -q "$SRC_ZIP" -d android/build
+          unzip -q /tmp/templates/templates/android_source.zip -d android/build
 
           mkdir -p android/build/src/main/java/com/godot/game
           cat << 'EOF' > android/build/src/main/java/com/godot/game/OmniBoardIMEService.java
@@ -827,8 +828,17 @@ jobs:
           open(p, "w").write(s.replace("</application>", inj))
           '
 
-          # 5. Import assets & Export Debug APK
-          mkdir -p build
+          # 5. Export Debug APK using Ubuntu pre-installed Android SDK
+          mkdir -p build ~/.config/godot
+          cat << EOF > ~/.config/godot/editor_settings-4.3.tres
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "/tmp/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
           cat << 'EOF' > export_presets.cfg
           [preset.0]
           name="Android"
