@@ -7,8 +7,22 @@ jobs:
     container:
       image: barichello/godot-ci:4.3
     steps:
-      - name: Generate Entire OmniBoard Project & Build APK
+      - name: Generate OmniBoard & Build APK
         run: |
+          set -e
+          # Ensure unzip and python3 exist
+          which unzip >/dev/null 2>&1 || (apt-get update && apt-get install -y unzip python3 curl)
+
+          # Locate Godot binary (fixes exit code 127)
+          GODOT_BIN=$(which godot 2>/dev/null || which godot4 2>/dev/null || find / -maxdepth 4 -type f -executable -name "godot*" 2>/dev/null | head -n 1)
+          echo "Found Godot at: $GODOT_BIN"
+
+          # Download Noto fonts so Hebrew, Greek, Bosnian & Math render cleanly
+          mkdir -p fonts
+          curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf" -o fonts/NotoSans.ttf || true
+          curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansHebrew/NotoSansHebrew-Regular.ttf" -o fonts/NotoSansHebrew.ttf || true
+          curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansMath/NotoSansMath-Regular.ttf" -o fonts/NotoSansMath.ttf || true
+
           # 1. project.godot
           cat << 'EOF' > project.godot
           ; Engine configuration file.
@@ -41,7 +55,7 @@ jobs:
           script = ExtResource("1")
           EOF
 
-          # 3. OmniBoard.gd (Complete Single-Script Hybrid Keyboard)
+          # 3. OmniBoard.gd
           cat << 'EOF' > OmniBoard.gd
           extends Control
 
@@ -66,6 +80,24 @@ jobs:
           	"favorites": ["★", "✓", "→", "₪", "€", "λ", "π", "∞", "∫", "≈", "≠", "≤", "≥", "√", "¯\\_(ツ)_/¯"],
           	"recents": []
           }
+
+          var custom_font: Font = null
+
+          func _load_fonts() -> void:
+          	var base := FontFile.new()
+          	if FileAccess.file_exists("res://fonts/NotoSans.ttf"):
+          		base.load_dynamic_font("res://fonts/NotoSans.ttf")
+          		var fallbacks: Array[Font] = []
+          		for p in ["res://fonts/NotoSansHebrew.ttf", "res://fonts/NotoSansMath.ttf"]:
+          			if FileAccess.file_exists(p):
+          				var fb := FontFile.new()
+          				fb.load_dynamic_font(p)
+          				fallbacks.append(fb)
+          		base.fallbacks = fallbacks
+          		custom_font = base
+          		var th := Theme.new()
+          		th.default_font = custom_font
+          		theme = th
 
           func _load_cfg() -> void:
           	if not FileAccess.file_exists(CFG_PATH):
@@ -169,6 +201,7 @@ jobs:
           	var is_special_key := false
           	var shift_state := false
           	var cfg_ref: Dictionary
+          	var font_ref: Font
           	var _touch_index := -1
           	var _start_pos := Vector2.ZERO
           	var _active_zone := 0
@@ -180,9 +213,10 @@ jobs:
           		Vector2(0.16, 0.82), Vector2(0.5, 0.84), Vector2(0.84, 0.82)
           	]
 
-          	func setup(p_glyphs: Array[String], p_cfg: Dictionary, p_special := false) -> void:
+          	func setup(p_glyphs: Array[String], p_cfg: Dictionary, p_font: Font, p_special := false) -> void:
           		glyphs = p_glyphs
           		cfg_ref = p_cfg
+          		font_ref = p_font
           		while glyphs.size() < 9:
           			glyphs.append("")
           		is_special_key = p_special
@@ -251,7 +285,7 @@ jobs:
           		sb.bg_color = bg_col
           		sb.set_corner_radius_all(8)
           		draw_style_box(sb, Rect2(Vector2.ZERO, size))
-          		var font := ThemeDB.fallback_font
+          		var font := font_ref if font_ref != null else ThemeDB.fallback_font
           		var main_txt := glyphs[0]
           		if shift_state and not is_special_key:
           			main_txt = "Σ" if main_txt == "ς" else main_txt.to_upper()
@@ -313,6 +347,7 @@ jobs:
           ]
 
           func _ready() -> void:
+          	_load_fonts()
           	_load_cfg()
           	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
           	if Engine.has_singleton("OmniBoardIME"):
@@ -379,7 +414,7 @@ jobs:
           			for item in key_def:
           				typed_arr.append(str(item))
           			var special := typed_arr[0] in ["⇧", "⌫"]
-          			k.setup(typed_arr, cfg, special)
+          			k.setup(typed_arr, cfg, custom_font, special)
           			k.size_flags_horizontal = Control.SIZE_EXPAND_FILL
           			if special:
           				k.size_flags_stretch_ratio = 1.4
@@ -406,7 +441,7 @@ jobs:
 
           func _make_bottom_key(arr: Array[String], special: bool, ratio: float) -> SwipeKey:
           	var k := SwipeKey.new()
-          	k.setup(arr, cfg, special)
+          	k.setup(arr, cfg, custom_font, special)
           	k.size_flags_horizontal = Control.SIZE_EXPAND_FILL
           	k.size_flags_stretch_ratio = ratio
           	k.key_triggered.connect(_on_key_triggered)
@@ -680,9 +715,12 @@ jobs:
           		_preview_input.caret_column = clamp(_preview_input.caret_column + delta, 0, _preview_input.text.length())
           EOF
 
-          # 4. Install Android Build Template & Inject Java IME Service
+          # 4. Find android_source.zip and install Android Build Template
+          SRC_ZIP=$(find /root -name "android_source.zip" 2>/dev/null | head -n 1)
+          echo "Found android_source.zip at: $SRC_ZIP"
           mkdir -p android/build
-          unzip -q /root/.local/share/godot/export_templates/4.3.stable/android_source.zip -d android/build
+          unzip -q "$SRC_ZIP" -d android/build
+
           mkdir -p android/build/src/main/java/com/godot/game
           cat << 'EOF' > android/build/src/main/java/com/godot/game/OmniBoardIMEService.java
           package com.godot.game;
@@ -789,7 +827,7 @@ jobs:
           open(p, "w").write(s.replace("</application>", inj))
           '
 
-          # 5. Export APK
+          # 5. Import assets & Export Debug APK
           mkdir -p build
           cat << 'EOF' > export_presets.cfg
           [preset.0]
@@ -803,7 +841,9 @@ jobs:
           package/unique_name="com.omniboard.custom"
           package/name="OmniBoard"
           EOF
-          godot --headless --export-debug "Android" build/OmniBoard.apk
+
+          "$GODOT_BIN" --headless --import || true
+          "$GODOT_BIN" --headless --export-debug "Android" build/OmniBoard.apk
 
       - name: Upload OmniBoard APK
         uses: actions/upload-artifact@v4
