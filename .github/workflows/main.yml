@@ -1,862 +1,886 @@
-name: Build OmniBoard APK
+name: Build OmniBoard Native APK
 on: [push, workflow_dispatch]
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
-      - name: Download Godot 4.3 & Build OmniBoard APK
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate Native Android IME & Build APK
         run: |
           set -e
-          mkdir -p /tmp/godot_bin /tmp/templates
-          curl -sL "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip" -o /tmp/godot.zip
-          unzip -q /tmp/godot.zip -d /tmp/godot_bin
-          chmod +x /tmp/godot_bin/Godot_v4.3-stable_linux.x86_64
-          GODOT_BIN="/tmp/godot_bin/Godot_v4.3-stable_linux.x86_64"
+          mkdir -p app/src/main/java/com/omniboard/ime app/src/main/res/xml gradle/wrapper
 
-          curl -sL "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz" -o /tmp/templates.zip
-          unzip -q /tmp/templates.zip -d /tmp/templates
-
-          # Generate debug keystore for signing APK
-          keytool -genkey -v -keystore /tmp/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-
-          # Download Noto fonts (Latin, Hebrew, Math)
-          mkdir -p fonts
-          curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf" -o fonts/NotoSans.ttf || true
-          curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansHebrew/NotoSansHebrew-Regular.ttf" -o fonts/NotoSansHebrew.ttf || true
-          curl -sL "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansMath/NotoSansMath-Regular.ttf" -o fonts/NotoSansMath.ttf || true
-
-          # 1. project.godot
-          cat << 'EOF' > project.godot
-          ; Engine configuration file.
-          config_version=5
-
-          [application]
-          config/name="OmniBoard"
-          run/main_scene="res://OmniBoard.tscn"
-          config/features=PackedStringArray("4.3", "Mobile")
-
-          [display]
-          window/size/viewport_width=1080
-          window/size/viewport_height=540
-          window/handheld/orientation=1
-          EOF
-
-          # 2. OmniBoard.tscn
-          cat << 'EOF' > OmniBoard.tscn
-          [gd_scene load_steps=2 format=3]
-
-          [ext_resource type="Script" path="res://OmniBoard.gd" id="1"]
-
-          [node name="OmniBoard" type="Control"]
-          layout_mode = 3
-          anchors_preset = 15
-          anchor_right = 1.0
-          anchor_bottom = 1.0
-          grow_horizontal = 2
-          grow_vertical = 2
-          script = ExtResource("1")
-          EOF
-
-          # 3. OmniBoard.gd
-          cat << 'EOF' > OmniBoard.gd
-          extends Control
-
-          signal ime_commit_text(text: String)
-          signal ime_backspace()
-          signal ime_enter()
-          signal ime_move_cursor(offset: int)
-
-          const CFG_PATH := "user://omniboard_cfg.json"
-
-          var cfg := {
-          	"kb_height_px": 540,
-          	"swipe_threshold": 32.0,
-          	"haptic_ms": 18,
-          	"show_sublabels": true,
-          	"key_gap": 4,
-          	"theme_bg": "#121316",
-          	"theme_key": "#1E2026",
-          	"theme_accent": "#5E81AC",
-          	"enabled_langs": ["EN", "HE", "BS", "BS_CYR", "GR", "SCI"],
-          	"active_lang": "EN",
-          	"favorites": ["★", "✓", "→", "₪", "€", "λ", "π", "∞", "∫", "≈", "≠", "≤", "≥", "√", "¯\\_(ツ)_/¯"],
-          	"recents": []
+          # 1. settings.gradle & root build.gradle
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
           }
-
-          var custom_font: Font = null
-
-          func _load_fonts() -> void:
-          	var base := FontFile.new()
-          	if FileAccess.file_exists("res://fonts/NotoSans.ttf"):
-          		base.load_dynamic_font("res://fonts/NotoSans.ttf")
-          		var fallbacks: Array[Font] = []
-          		for p in ["res://fonts/NotoSansHebrew.ttf", "res://fonts/NotoSansMath.ttf"]:
-          			if FileAccess.file_exists(p):
-          				var fb := FontFile.new()
-          				fb.load_dynamic_font(p)
-          				fallbacks.append(fb)
-          		base.fallbacks = fallbacks
-          		custom_font = base
-          		var th := Theme.new()
-          		th.default_font = custom_font
-          		theme = th
-
-          func _load_cfg() -> void:
-          	if not FileAccess.file_exists(CFG_PATH):
-          		_save_cfg()
-          		return
-          	var file := FileAccess.open(CFG_PATH, FileAccess.READ)
-          	var parsed = JSON.parse_string(file.get_as_text())
-          	if typeof(parsed) == TYPE_DICTIONARY:
-          		cfg.merge(parsed, true)
-          	if cfg["enabled_langs"].is_empty():
-          		cfg["enabled_langs"] = ["EN"]
-          	if not (cfg["active_lang"] in cfg["enabled_langs"]):
-          		cfg["active_lang"] = cfg["enabled_langs"][0]
-
-          func _save_cfg() -> void:
-          	var file := FileAccess.open(CFG_PATH, FileAccess.WRITE)
-          	file.store_string(JSON.stringify(cfg, "\t"))
-
-          func _add_recent(char_str: String) -> void:
-          	var recents: Array = cfg["recents"]
-          	recents.erase(char_str)
-          	recents.push_front(char_str)
-          	if recents.size() > 36:
-          		recents.resize(36)
-          	_save_cfg()
-
-          func _toggle_favorite(char_str: String) -> void:
-          	var favs: Array = cfg["favorites"]
-          	if char_str in favs:
-          		favs.erase(char_str)
-          	else:
-          		favs.push_front(char_str)
-          	_save_cfg()
-
-          const LAYOUTS := {
-          	"EN": {
-          		"name": "English (QWERTY)",
-          		"short": "EN",
-          		"has_shift": true,
-          		"rows": [
-          			[["q","1","~","","","","","",""],["w","2","@","","","","","",""],["e","3","#","€","","","","",""],["r","4","$","","","","","",""],["t","5","%","","","","","",""],["y","6","^","","","","","",""],["u","7","&","ü","","","","",""],["i","8","*","∞","","","","",""],["o","9","(","°","","","","",""],["p","0",")","π","","","","",""]],
-          			[["a","!","`","ä","","","","",""],["s","§","\\","ß","","","","",""],["d","$","|","°","","","","",""],["f","[","{","","","","","",""],["g","]","}","","","","","",""],["h","<","«","","","","","",""],["j",">","»","","","","","",""],["k","'","\"","","","","","",""],["l",";",":","λ","","","","",""]],
-          			[["⇧","","","","","","","",""],["z","=","≠","","","","","",""],["x","+","×","","","","","",""],["c","-","—","©","","","","",""],["v","_","✓","","","","","",""],["b","/","?","","","","","",""],["n",",","!","ñ","","","","",""],["m",".","…","µ","","","","",""],["⌫","","","","","","","",""]]
-          		]
-          	},
-          	"HE": {
-          		"name": "עברית (Hebrew)",
-          		"short": "עב",
-          		"has_shift": false,
-          		"rows": [
-          			[["/","1","~","׳","","","","",""],["'","2","@","״","","","","",""],["ק","3","#","ָ","","","","",""],["ר","4","₪","ַ","","","","",""],["א","5","%","ְ","","","","",""],["ט","6","^","ֹ","","","","",""],["ו","7","&","ּ","","","","",""],["ן","8","*","ֻ","","","","",""],["ם","9",")","ֵ","","","","",""],["פ","0","(","ֶ","","","","",""]],
-          			[["ש","!","`","ִ","","","","",""],["ד","§","\\","","","","","",""],["ג","₪","|","","","","","",""],["כ","]","}","","","","","",""],["ע","[","{","","","","","",""],["י",">","»","","","","","",""],["ח","<","«","","","","","",""],["ל","\"","'","","","","","",""],["ך",":",";","","","","","",""],["ף","-","—","","","","","",""]],
-          			[["ז","=","≠","","","","","",""],["ס","+","×","","","","","",""],["ב","_","✓","","","","","",""],["ה","/","?","","","","","",""],["נ",",","!","","","","","",""],["מ",".","…","","","","","",""],["צ","׳","","","","","","",""],["ת","״","","","","","","",""],["ץ","₪","","","","","","",""],["⌫","","","","","","","",""]]
-          		]
-          	},
-          	"BS": {
-          		"name": "Bosanski (Latinica)",
-          		"short": "BS",
-          		"has_shift": true,
-          		"rows": [
-          			[["q","1","~","","","","","",""],["w","2","@","","","","","",""],["e","3","#","€","","","","",""],["r","4","$","","","","","",""],["t","5","%","","","","","",""],["z","6","^","","","","","",""],["u","7","&","","","","","",""],["i","8","*","","","","","",""],["o","9","(","°","","","","",""],["p","0",")","","","","","",""],["š","[","{","","","","","",""],["đ","]","}","","","","","",""]],
-          			[["a","!","`","","","","","",""],["s","§","\\","","","","","",""],["d","dž","|","Dž","","","","",""],["f","[","{","","","","","",""],["g","]","}","","","","","",""],["h","<","«","","","","","",""],["j",">","»","","","","","",""],["k","'","\"","","","","","",""],["l","lj",":","Lj","","","","",""],["č",";","\"","","","","","",""],["ć","'","?","","","","","",""],["ž","-","—","","","","","",""]],
-          			[["⇧","","","","","","","",""],["y","=","≠","","","","","",""],["x","+","×","","","","","",""],["c","-","—","©","","","","",""],["v","_","✓","","","","","",""],["b","/","?","","","","","",""],["n","nj","!","Nj","","","","",""],["m",".","…","","","","","",""],["⌫","","","","","","","",""]]
-          		]
-          	},
-          	"BS_CYR": {
-          		"name": "Босански (Ћирилица)",
-          		"short": "ЋИР",
-          		"has_shift": true,
-          		"rows": [
-          			[["љ","1","~","","","","","",""],["њ","2","@","","","","","",""],["е","3","#","€","","","","",""],["р","4","$","","","","","",""],["т","5","%","","","","","",""],["з","6","^","","","","","",""],["у","7","&","","","","","",""],["и","8","*","","","","","",""],["о","9","(","","","","","",""],["п","0",")","","","","","",""],["ш","[","{","","","","","",""],["ђ","]","}","","","","","",""]],
-          			[["а","!","`","","","","","",""],["с","§","\\","","","","","",""],["д","$","|","","","","","",""],["ф","[","{","","","","","",""],["г","]","}","","","","","",""],["х","<","«","","","","","",""],["ј",">","»","","","","","",""],["к","'","\"","","","","","",""],["л",";",":","","","","","",""],["ч","\"","?","","","","","",""],["ћ","'","!","","","","","",""],["ж","-","—","","","","","",""]],
-          			[["⇧","","","","","","","",""],["џ","=","≠","","","","","",""],["ц","+","×","","","","","",""],["в","-","—","","","","","",""],["б","_","✓","","","","","",""],["н","/","?","","","","","",""],["м",",","!","","","","","",""],["⌫","","","","","","","",""]]
-          		]
-          	},
-          	"GR": {
-          		"name": "Ελληνικά (Greek)",
-          		"short": "ΕΛ",
-          		"has_shift": true,
-          		"rows": [
-          			[["ς","1",";","","","","","",""],["ε","2","@","έ","","","","",""],["ρ","3","#","€","","","","",""],["τ","4","$","","","","","",""],["υ","5","%","ύ","ϋ","ΰ","","",""],["θ","6","^","","","","","",""],["ι","7","&","ί","ϊ","ΐ","","",""],["ο","8","*","ό","","","","",""],["π","9","(","","","","","",""],["«","0",")","»","","","","",""]],
-          			[["α","!","`","ά","","","","",""],["σ","§","\\","ς","","","","",""],["δ","$","|","∆","","","","",""],["φ","[","{","","","","","",""],["γ","]","}","","","","","",""],["η","<","«","ή","","","","",""],["ξ",">","»","","","","","",""],["κ","'","\"","","","","","",""],["λ","·",":","","","","","",""]],
-          			[["⇧","","","","","","","",""],["ζ","=","≠","","","","","",""],["χ","+","×","","","","","",""],["ψ","-","—","","","","","",""],["ω","_","✓","ώ","","","","",""],["β","/","?","","","","","",""],["ν",",","!","","","","","",""],["μ",".","…","µ","","","","",""],["⌫","","","","","","","",""]]
-          		]
-          	},
-          	"SCI": {
-          		"name": "Math & Science (∑π)",
-          		"short": "∑π",
-          		"has_shift": false,
-          		"rows": [
-          			[["∀","¬","1","⊤","⊥","⊢","⊨","",""],["∃","∄","2","∴","∵","","","",""],["∈","∉","3","∋","∌","","","",""],["⊂","⊆","4","⊃","⊇","⊄","∅","",""],["∪","∩","5","∖","⊕","⊗","","",""],["∫","∬","6","∭","∮","∯","","",""],["∂","∇","7","∆","∑","∏","","",""],["°","′","8","″","∠","⊥","∥","",""],["(","[","9","{","⟨","⌊","⌈","",""],[")","]","0","}","⟩","⌋","⌉","",""]],
-          			[["≈","≡","!","≢","≅","∼","∝","",""],["≠","=","|","≔","≝","≜","","",""],["≤","<","≪","≲","≺","≼","","",""],["≥",">","≫","≳","≻","≽","","",""],["±","∓","+","-","⊕","⊖","","",""],["×","⋅","*","⊗","∗","∘","","",""],["÷","/","%","∣","∤","∶","","",""],["√","∛","^","∜","ⁿ","log","ln","",""],["∞","ℵ","∅","ℝ","ℂ","ℕ","ℤ","ℚ",""],["π","ℯ","ℏ","φ","θ","λ","μ","Ω","σ"]],
-          			[["²","⁰","¹","³","⁴","⁵","⁶","⁷","⁸"],["³","⁹","⁺","⁻","⁼","⁽","⁾","ⁱ","ⁿ"],["₀","₁","₂","₃","₄","₅","₆","₇","₈"],["₁","₉","₊","₋","₌","₍","₎","ₓ","ₙ"],["→","←","↑","↓","↔","↦","↪","⟶",""],["⇒","⇐","⇑","⇓","⇔","⟺","⟹","⟸",""],["†","‡","§","¶","‰","‱","℃","℉","Å"],["⌫","","","","","","","",""]]
-          		]
-          	}
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
           }
-
-          class SwipeKey extends Control:
-          	signal key_triggered(output: String, is_special: bool)
-          	var glyphs: Array[String] = ["", "", "", "", "", "", "", "", ""]
-          	var is_special_key := false
-          	var shift_state := false
-          	var cfg_ref: Dictionary
-          	var font_ref: Font
-          	var _touch_index := -1
-          	var _start_pos := Vector2.ZERO
-          	var _active_zone := 0
-          	var _is_pressed := false
-
-          	const ZONE_OFFSETS := [
-          		Vector2(0.5, 0.5), Vector2(0.16, 0.18), Vector2(0.5, 0.16),
-          		Vector2(0.84, 0.18), Vector2(0.14, 0.5), Vector2(0.86, 0.5),
-          		Vector2(0.16, 0.82), Vector2(0.5, 0.84), Vector2(0.84, 0.82)
-          	]
-
-          	func setup(p_glyphs: Array[String], p_cfg: Dictionary, p_font: Font, p_special := false) -> void:
-          		glyphs = p_glyphs
-          		cfg_ref = p_cfg
-          		font_ref = p_font
-          		while glyphs.size() < 9:
-          			glyphs.append("")
-          		is_special_key = p_special
-          		queue_redraw()
-
-          	func set_shift(enabled: bool) -> void:
-          		shift_state = enabled
-          		queue_redraw()
-
-          	func _gui_input(event: InputEvent) -> void:
-          		if event is InputEventScreenTouch:
-          			if event.pressed and _touch_index == -1:
-          				_touch_index = event.index
-          				_start_pos = event.position
-          				_active_zone = 0
-          				_is_pressed = true
-          				_haptic()
-          				queue_redraw()
-          			elif not event.pressed and event.index == _touch_index:
-          				_commit_active_zone()
-          				_touch_index = -1
-          				_is_pressed = false
-          				_active_zone = 0
-          				queue_redraw()
-          		elif event is InputEventScreenDrag and event.index == _touch_index:
-          			var delta: Vector2 = event.position - _start_pos
-          			var threshold: float = cfg_ref["swipe_threshold"]
-          			var new_zone := 0
-          			if delta.length() >= threshold:
-          				var angle := rad_to_deg(delta.angle())
-          				new_zone = _angle_to_zone(angle)
-          				if glyphs[new_zone] == "":
-          					new_zone = 0
-          			if new_zone != _active_zone:
-          				_active_zone = new_zone
-          				_haptic()
-          				queue_redraw()
-
-          	func _angle_to_zone(deg: float) -> int:
-          		if deg >= -22.5 and deg < 22.5: return 5
-          		if deg >= 22.5 and deg < 67.5: return 8
-          		if deg >= 67.5 and deg < 112.5: return 7
-          		if deg >= 112.5 and deg < 157.5: return 6
-          		if deg >= 157.5 or deg < -157.5: return 4
-          		if deg >= -157.5 and deg < -112.5: return 1
-          		if deg >= -112.5 and deg < -67.5: return 2
-          		return 3
-
-          	func _commit_active_zone() -> void:
-          		var out := glyphs[_active_zone]
-          		if out == "":
-          			out = glyphs[0]
-          		if out != "":
-          			if shift_state and not is_special_key:
-          				out = "Σ" if out == "ς" else out.to_upper()
-          			key_triggered.emit(out, is_special_key)
-
-          	func _haptic() -> void:
-          		var ms: int = cfg_ref["haptic_ms"]
-          		if ms > 0:
-          			Input.vibrate_handheld(ms)
-
-          	func _draw() -> void:
-          		var bg_col := Color(cfg_ref["theme_accent"] if _is_pressed else cfg_ref["theme_key"])
-          		var sb := StyleBoxFlat.new()
-          		sb.bg_color = bg_col
-          		sb.set_corner_radius_all(8)
-          		draw_style_box(sb, Rect2(Vector2.ZERO, size))
-          		var font := font_ref if font_ref != null else ThemeDB.fallback_font
-          		var main_txt := glyphs[0]
-          		if shift_state and not is_special_key:
-          			main_txt = "Σ" if main_txt == "ς" else main_txt.to_upper()
-          		var main_size := 23 if not is_special_key else 17
-          		var main_col := Color.WHITE if _active_zone == 0 else Color(1, 1, 1, 0.35)
-          		_draw_centered_text(font, main_txt, size * 0.5, main_size, main_col)
-          		if cfg_ref["show_sublabels"] and not is_special_key:
-          			for i in range(1, 9):
-          				if glyphs[i] == "":
-          					continue
-          				var pos := Vector2(size.x * ZONE_OFFSETS[i].x, size.y * ZONE_OFFSETS[i].y)
-          				var is_sel := (_active_zone == i)
-          				var sub_col := Color("#A3BE8C") if is_sel else Color(0.68, 0.72, 0.80, 0.85)
-          				_draw_centered_text(font, glyphs[i], pos, 19 if is_sel else 12, sub_col)
-
-          	func _draw_centered_text(font: Font, txt: String, center: Vector2, fsize: int, col: Color) -> void:
-          		var str_sz := font.get_string_size(txt, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
-          		draw_string(font, Vector2(center.x - str_sz.x * 0.5, center.y + str_sz.y * 0.28), txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, col)
-
-          enum ViewMode { KEYBOARD, UNICODE, SETTINGS }
-          var current_mode := ViewMode.KEYBOARD
-          var is_shifted := false
-          var is_caps_lock := false
-          var _last_shift_tap := 0
-          var _android_ime_plugin: Object = null
-          var _root_panel: PanelContainer
-          var _kb_container: VBoxContainer
-          var _unicode_view: VBoxContainer
-          var _settings_view: ScrollContainer
-          var _preview_input: LineEdit
-          var _lang_nav_btn: Button
-          var _all_keys: Array[SwipeKey] = []
-          var _uni_block_selector: OptionButton
-          var _uni_hex_input: LineEdit
-          var _uni_info_label: Label
-          var _uni_grid: GridContainer
-
-          const UNICODE_BLOCKS := [
-          	{"name": "Favorites ★", "start": -1, "end": -1},
-          	{"name": "Recent ↺", "start": -2, "end": -2},
-          	{"name": "Greek & Coptic", "start": 0x0370, "end": 0x03FF},
-          	{"name": "Math Operators", "start": 0x2200, "end": 0x22FF},
-          	{"name": "Misc Math-A", "start": 0x27C0, "end": 0x27EF},
-          	{"name": "Misc Math-B", "start": 0x2980, "end": 0x29FF},
-          	{"name": "Superscripts & Sub", "start": 0x2070, "end": 0x209F},
-          	{"name": "Letterlike (ℝℂℕ)", "start": 0x2100, "end": 0x214F},
-          	{"name": "Arrows", "start": 0x2190, "end": 0x21FF},
-          	{"name": "Hebrew + Niqqud", "start": 0x0590, "end": 0x05FF},
-          	{"name": "Cyrillic", "start": 0x0400, "end": 0x04FF},
-          	{"name": "Latin Extended-A", "start": 0x0100, "end": 0x017F},
-          	{"name": "Geometric Shapes", "start": 0x25A0, "end": 0x25FF},
-          	{"name": "Box Drawing", "start": 0x2500, "end": 0x257F},
-          	{"name": "Misc Technical", "start": 0x2300, "end": 0x23FF},
-          	{"name": "Misc Symbols", "start": 0x2600, "end": 0x26FF},
-          	{"name": "Dingbats", "start": 0x2700, "end": 0x27BF},
-          	{"name": "Braille", "start": 0x2800, "end": 0x28FF},
-          	{"name": "Currency", "start": 0x20A0, "end": 0x20CF},
-          	{"name": "Emoticons", "start": 0x1F600, "end": 0x1F64F}
-          ]
-
-          func _ready() -> void:
-          	_load_fonts()
-          	_load_cfg()
-          	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-          	if Engine.has_singleton("OmniBoardIME"):
-          		_android_ime_plugin = Engine.get_singleton("OmniBoardIME")
-          	_build_ui()
-          	_apply_dimensions()
-
-          func _build_ui() -> void:
-          	var outer := VBoxContainer.new()
-          	outer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-          	add_child(outer)
-          	_preview_input = LineEdit.new()
-          	_preview_input.placeholder_text = "OmniBoard Live Sandbox..."
-          	_preview_input.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          	_preview_input.virtual_keyboard_enabled = false
-          	_preview_input.visible = (_android_ime_plugin == null)
-          	outer.add_child(_preview_input)
-          	_root_panel = PanelContainer.new()
-          	var sb := StyleBoxFlat.new()
-          	sb.bg_color = Color(cfg["theme_bg"])
-          	_root_panel.add_theme_stylebox_override("panel", sb)
-          	outer.add_child(_root_panel)
-          	var main_vbox := VBoxContainer.new()
-          	main_vbox.add_theme_constant_override("separation", 6)
-          	_root_panel.add_child(main_vbox)
-          	var toolbar := HBoxContainer.new()
-          	toolbar.custom_minimum_size.y = 44
-          	toolbar.add_theme_constant_override("separation", 6)
-          	main_vbox.add_child(toolbar)
-          	_lang_nav_btn = _add_nav_btn(toolbar, "🌐 " + LAYOUTS[cfg["active_lang"]]["short"], _cycle_language)
-          	_add_nav_btn(toolbar, "Ω Unicode", func(): _switch_mode(ViewMode.UNICODE))
-          	_add_nav_btn(toolbar, "←", func(): _dispatch_cursor(-1))
-          	_add_nav_btn(toolbar, "→", func(): _dispatch_cursor(1))
-          	_add_nav_btn(toolbar, "📋", func(): _dispatch_text(DisplayServer.clipboard_get()))
-          	_add_nav_btn(toolbar, "⚙", func(): _switch_mode(ViewMode.SETTINGS))
-          	_kb_container = VBoxContainer.new()
-          	_kb_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          	_kb_container.add_theme_constant_override("separation", cfg["key_gap"])
-          	main_vbox.add_child(_kb_container)
-          	_rebuild_keyboard_rows()
-          	_unicode_view = _build_unicode_explorer()
-          	_unicode_view.visible = false
-          	main_vbox.add_child(_unicode_view)
-          	_settings_view = _build_inline_settings()
-          	_settings_view.visible = false
-          	main_vbox.add_child(_settings_view)
-
-          func _rebuild_keyboard_rows() -> void:
-          	for child in _kb_container.get_children():
-          		child.queue_free()
-          	_all_keys.clear()
-          	var layout: Dictionary = LAYOUTS.get(cfg["active_lang"], LAYOUTS["EN"])
-          	if not layout["has_shift"]:
-          		is_shifted = false
-          		is_caps_lock = false
-          	for row_data in layout["rows"]:
-          		var hbox := HBoxContainer.new()
-          		hbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          		hbox.add_theme_constant_override("separation", cfg["key_gap"])
-          		_kb_container.add_child(hbox)
-          		for key_def in row_data:
-          			var k := SwipeKey.new()
-          			var typed_arr: Array[String] = []
-          			for item in key_def:
-          				typed_arr.append(str(item))
-          			var special := typed_arr[0] in ["⇧", "⌫"]
-          			k.setup(typed_arr, cfg, custom_font, special)
-          			k.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          			if special:
-          				k.size_flags_stretch_ratio = 1.4
-          			k.key_triggered.connect(_on_key_triggered)
-          			hbox.add_child(k)
-          			_all_keys.append(k)
-          	var bottom_row := HBoxContainer.new()
-          	bottom_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          	bottom_row.add_theme_constant_override("separation", cfg["key_gap"])
-          	_kb_container.add_child(bottom_row)
-          	var short_code: String = layout["short"]
-          	for bk in [
-          		_make_bottom_key(["Ω","★","π","→","∫","√","","",""], true, 1.15),
-          		_make_bottom_key(["🌐","","","","","","","",""], true, 1.15),
-          		_make_bottom_key([",",";","<","«","≈","≠","","",""], false, 0.9),
-          		_make_bottom_key([short_code,"","🌐","","←","→","","",""], false, 4.0),
-          		_make_bottom_key([".",":",">","»","?","!","≤","≥",""], false, 0.9),
-          		_make_bottom_key(["⏎","","","","","","","",""], true, 1.4)
-          	]:
-          		bottom_row.add_child(bk)
-          		_all_keys.append(bk)
-          	if _lang_nav_btn:
-          		_lang_nav_btn.text = "🌐 " + short_code
-
-          func _make_bottom_key(arr: Array[String], special: bool, ratio: float) -> SwipeKey:
-          	var k := SwipeKey.new()
-          	k.setup(arr, cfg, custom_font, special)
-          	k.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	k.size_flags_stretch_ratio = ratio
-          	k.key_triggered.connect(_on_key_triggered)
-          	return k
-
-          func _cycle_language() -> void:
-          	var enabled: Array = cfg["enabled_langs"]
-          	if enabled.is_empty():
-          		enabled = ["EN"]
-          	cfg["active_lang"] = enabled[(enabled.find(cfg["active_lang"]) + 1) % enabled.size()]
-          	_save_cfg()
-          	_rebuild_keyboard_rows()
-          	if current_mode != ViewMode.KEYBOARD:
-          		_switch_mode(ViewMode.KEYBOARD)
-
-          func _build_unicode_explorer() -> VBoxContainer:
-          	var container := VBoxContainer.new()
-          	container.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          	container.add_theme_constant_override("separation", 6)
-          	var top_bar := HBoxContainer.new()
-          	container.add_child(top_bar)
-          	_uni_block_selector = OptionButton.new()
-          	_uni_block_selector.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	for b in UNICODE_BLOCKS:
-          		_uni_block_selector.add_item(b["name"])
-          	_uni_block_selector.item_selected.connect(_on_uni_block_changed)
-          	top_bar.add_child(_uni_block_selector)
-          	_uni_hex_input = LineEdit.new()
-          	_uni_hex_input.placeholder_text = "U+222B"
-          	_uni_hex_input.custom_minimum_size.x = 120
-          	_uni_hex_input.virtual_keyboard_enabled = false
-          	_uni_hex_input.text_submitted.connect(_on_uni_hex_submitted)
-          	top_bar.add_child(_uni_hex_input)
-          	var go_btn := Button.new()
-          	go_btn.text = "Hex"
-          	go_btn.pressed.connect(func(): _on_uni_hex_submitted(_uni_hex_input.text))
-          	top_bar.add_child(go_btn)
-          	_uni_info_label = Label.new()
-          	_uni_info_label.text = "Tap to type • Right-click/Hold to ★"
-          	_uni_info_label.add_theme_font_size_override("font_size", 13)
-          	_uni_info_label.modulate = Color(0.75, 0.8, 0.85)
-          	container.add_child(_uni_info_label)
-          	var scroll := ScrollContainer.new()
-          	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-          	container.add_child(scroll)
-          	_uni_grid = GridContainer.new()
-          	_uni_grid.columns = 9
-          	_uni_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	_uni_grid.add_theme_constant_override("h_separation", 4)
-          	_uni_grid.add_theme_constant_override("v_separation", 4)
-          	scroll.add_child(_uni_grid)
-          	_on_uni_block_changed(0)
-          	return container
-
-          func _on_uni_block_changed(idx: int) -> void:
-          	for child in _uni_grid.get_children():
-          		child.queue_free()
-          	var block: Dictionary = UNICODE_BLOCKS[idx]
-          	if block["start"] == -1:
-          		for ch in cfg["favorites"]:
-          			if ch.length() > 0:
-          				_add_uni_cell(ch, ch.unicode_at(0))
-          	elif block["start"] == -2:
-          		for ch in cfg["recents"]:
-          			if ch.length() > 0:
-          				_add_uni_cell(ch, ch.unicode_at(0))
-          	else:
-          		for cp in range(block["start"], min(block["end"], block["start"] + 255) + 1):
-          			_add_uni_cell(String.chr(cp), cp)
-
-          func _on_uni_hex_submitted(raw: String) -> void:
-          	var clean := raw.strip_edges().to_upper().replace("U+", "").replace("0X", "")
-          	if clean.is_valid_hex_number():
-          		var cp := clean.hex_to_int()
-          		if cp > 0 and cp <= 0x10FFFF:
-          			var glyph := String.chr(cp)
-          			_uni_info_label.text = "Inserted U+%04X (%s)" % [cp, glyph]
-          			_add_recent(glyph)
-          			_dispatch_text(glyph)
-
-          func _add_uni_cell(glyph: String, cp: int) -> void:
-          	var btn := Button.new()
-          	btn.text = glyph
-          	btn.custom_minimum_size = Vector2(0, 56)
-          	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	btn.add_theme_font_size_override("font_size", 22)
-          	btn.pressed.connect(func():
-          		_uni_info_label.text = "U+%04X  |  Dec: %d" % [cp, cp]
-          		_add_recent(glyph)
-          		_dispatch_text(glyph)
-          	)
-          	btn.gui_input.connect(func(ev: InputEvent):
-          		if ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_RIGHT and ev.pressed:
-          			_toggle_favorite(glyph)
-          			_uni_info_label.text = "Toggled Favorite ★ for U+%04X" % cp
-          	)
-          	_uni_grid.add_child(btn)
-
-          func _build_inline_settings() -> ScrollContainer:
-          	var scroll := ScrollContainer.new()
-          	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-          	var vbox := VBoxContainer.new()
-          	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	vbox.add_theme_constant_override("separation", 10)
-          	scroll.add_child(vbox)
-          	var header := Label.new()
-          	header.text = "OmniBoard Inline Settings (Saved Automatically)"
-          	header.add_theme_font_size_override("font_size", 16)
-          	vbox.add_child(header)
-          	var lang_grid := GridContainer.new()
-          	lang_grid.columns = 2
-          	vbox.add_child(lang_grid)
-          	for lang_key in LAYOUTS.keys():
-          		var cb := CheckButton.new()
-          		cb.text = LAYOUTS[lang_key]["name"]
-          		cb.button_pressed = (lang_key in cfg["enabled_langs"])
-          		cb.toggled.connect(func(on: bool):
-          			var list: Array = cfg["enabled_langs"]
-          			if on and not (lang_key in list):
-          				list.append(lang_key)
-          			elif not on and list.size() > 1:
-          				list.erase(lang_key)
-          			else:
-          				cb.button_pressed = true
-          			if not (cfg["active_lang"] in list):
-          				cfg["active_lang"] = list[0]
-          			_save_cfg()
-          			_rebuild_keyboard_rows()
-          		)
-          		lang_grid.add_child(cb)
-          	_add_slider_setting(vbox, "Keyboard Height (px)", 360, 820, cfg["kb_height_px"], func(val):
-          		cfg["kb_height_px"] = int(val)
-          		_apply_dimensions()
-          		_save_cfg()
-          	)
-          	_add_slider_setting(vbox, "Corner Swipe Distance (px)", 16, 72, cfg["swipe_threshold"], func(val):
-          		cfg["swipe_threshold"] = val
-          		_save_cfg()
-          	)
-          	_add_slider_setting(vbox, "Haptic Vibration (ms)", 0, 50, cfg["haptic_ms"], func(val):
-          		cfg["haptic_ms"] = int(val)
-          		_save_cfg()
-          	)
-          	var sub_toggle := CheckButton.new()
-          	sub_toggle.text = "Show Corner Sub-Characters on Keys"
-          	sub_toggle.button_pressed = cfg["show_sublabels"]
-          	sub_toggle.toggled.connect(func(on: bool):
-          		cfg["show_sublabels"] = on
-          		_save_cfg()
-          		for k in _all_keys:
-          			k.queue_redraw()
-          	)
-          	vbox.add_child(sub_toggle)
-          	var done_btn := Button.new()
-          	done_btn.text = "✓ Done — Return to Keyboard"
-          	done_btn.custom_minimum_size.y = 48
-          	done_btn.pressed.connect(func(): _switch_mode(ViewMode.KEYBOARD))
-          	vbox.add_child(done_btn)
-          	return scroll
-
-          func _add_slider_setting(parent: Control, title: String, min_v: float, max_v: float, cur_v: float, cb: Callable) -> void:
-          	var row := HBoxContainer.new()
-          	var lbl := Label.new()
-          	lbl.text = "%s: %d" % [title, int(cur_v)]
-          	lbl.custom_minimum_size.x = 240
-          	var slider := HSlider.new()
-          	slider.min_value = min_v
-          	slider.max_value = max_v
-          	slider.value = cur_v
-          	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	slider.value_changed.connect(func(v: float):
-          		lbl.text = "%s: %d" % [title, int(v)]
-          		cb.call(v)
-          	)
-          	row.add_child(lbl)
-          	row.add_child(slider)
-          	parent.add_child(row)
-
-          func _add_nav_btn(parent: Control, label_txt: String, cb: Callable) -> Button:
-          	var b := Button.new()
-          	b.text = label_txt
-          	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-          	b.pressed.connect(cb)
-          	parent.add_child(b)
-          	return b
-
-          func _switch_mode(mode: ViewMode) -> void:
-          	current_mode = mode
-          	_kb_container.visible = (mode == ViewMode.KEYBOARD)
-          	_unicode_view.visible = (mode == ViewMode.UNICODE)
-          	_settings_view.visible = (mode == ViewMode.SETTINGS)
-          	if mode == ViewMode.UNICODE:
-          		_on_uni_block_changed(_uni_block_selector.selected)
-
-          func _apply_dimensions() -> void:
-          	var h: int = cfg["kb_height_px"]
-          	_root_panel.custom_minimum_size.y = h
-          	if _android_ime_plugin:
-          		_android_ime_plugin.call("setKeyboardHeight", h)
-
-          func _on_key_triggered(output: String, _is_special: bool) -> void:
-          	if output == LAYOUTS[cfg["active_lang"]]["short"]:
-          		_dispatch_text(" ")
-          		return
-          	if output == "🌐":
-          		_cycle_language()
-          		return
-          	if output == "Ω":
-          		_switch_mode(ViewMode.UNICODE)
-          		return
-          	if output == "⇧":
-          		var now := Time.get_ticks_msec()
-          		if now - _last_shift_tap < 320:
-          			is_caps_lock = !is_caps_lock
-          			is_shifted = is_caps_lock
-          		else:
-          			is_caps_lock = false
-          			is_shifted = !is_shifted
-          		_last_shift_tap = now
-          		for k in _all_keys:
-          			k.set_shift(is_shifted)
-          		return
-          	if output == "⌫":
-          		_dispatch_backspace()
-          		return
-          	if output == "⏎":
-          		_dispatch_enter()
-          		return
-          	if output == "←":
-          		_dispatch_cursor(-1)
-          		return
-          	if output == "→":
-          		_dispatch_cursor(1)
-          		return
-          	_dispatch_text(output)
-          	if is_shifted and not is_caps_lock:
-          		is_shifted = false
-          		for k in _all_keys:
-          			k.set_shift(false)
-
-          func _dispatch_text(txt: String) -> void:
-          	ime_commit_text.emit(txt)
-          	if _android_ime_plugin:
-          		_android_ime_plugin.call("commitText", txt)
-          	elif _preview_input.visible:
-          		_preview_input.insert_text_at_caret(txt)
-
-          func _dispatch_backspace() -> void:
-          	ime_backspace.emit()
-          	if _android_ime_plugin:
-          		_android_ime_plugin.call("deleteSurroundingText", 1, 0)
-          	elif _preview_input.visible and _preview_input.caret_column > 0:
-          		var col := _preview_input.caret_column
-          		var t := _preview_input.text
-          		_preview_input.text = t.substr(0, col - 1) + t.substr(col)
-          		_preview_input.caret_column = col - 1
-
-          func _dispatch_enter() -> void:
-          	ime_enter.emit()
-          	if _android_ime_plugin:
-          		_android_ime_plugin.call("sendEnter")
-          	elif _preview_input.visible:
-          		_preview_input.text = ""
-
-          func _dispatch_cursor(delta: int) -> void:
-          	ime_move_cursor.emit(delta)
-          	if _android_ime_plugin:
-          		_android_ime_plugin.call("moveCursor", delta)
-          	elif _preview_input.visible:
-          		_preview_input.caret_column = clamp(_preview_input.caret_column + delta, 0, _preview_input.text.length())
+          rootProject.name = "OmniBoard"
+          include ':app'
           EOF
 
-          # 4. Install Android Build Template from downloaded templates & Inject Java IME Service
-          mkdir -p android/build
-          unzip -q /tmp/templates/templates/android_source.zip -d android/build
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
 
-          mkdir -p android/build/src/main/java/com/godot/game
-          cat << 'EOF' > android/build/src/main/java/com/godot/game/OmniBoardIMEService.java
-          package com.godot.game;
+          # 2. app/build.gradle (Zero external dependencies - uses pure Android SDK)
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.omniboard.ime'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.omniboard.ime"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              buildTypes {
+                  release { minifyEnabled false }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          # 3. method.xml
+          cat << 'EOF' > app/src/main/res/xml/method.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:supportsSwitchingToNextInputMethod="true" />
+          EOF
+
+          # 4. AndroidManifest.xml (Headless trigger + System Keyboard Service)
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <application
+                  android:label="OmniBoard"
+                  android:allowBackup="true">
+
+                  <activity
+                      android:name=".SetupActivity"
+                      android:theme="@android:style/Theme.NoDisplay"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OmniBoardService"
+                      android:label="OmniBoard"
+                      android:permission="android.permission.BIND_INPUT_METHOD"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.view.im"
+                          android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          # 5. SetupActivity.java (Opens Android Keyboard Settings/Picker & closes immediately)
+          cat << 'EOF' > app/src/main/java/com/omniboard/ime/SetupActivity.java
+          package com.omniboard.ime;
+
           import android.app.Activity;
-          import android.content.*;
-          import android.inputmethodservice.InputMethodService;
+          import android.content.Context;
+          import android.content.Intent;
           import android.os.Bundle;
           import android.provider.Settings;
-          import android.view.*;
-          import android.view.inputmethod.*;
-          import android.widget.FrameLayout;
-          import org.godotengine.godot.*;
-          import org.godotengine.godot.plugin.*;
-          import java.util.*;
+          import android.view.inputmethod.InputMethodInfo;
+          import android.view.inputmethod.InputMethodManager;
 
-          public class OmniBoardIMEService extends InputMethodService implements GodotHost {
-              private Godot godotInstance = null;
-              private FrameLayout container = null;
-
-              public static class SetupTriggerActivity extends Activity {
-                  @Override protected void onCreate(Bundle b) {
-                      super.onCreate(b);
-                      InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                      boolean enabled = false;
-                      if (imm != null) for (InputMethodInfo i : imm.getEnabledInputMethodList()) if (i.getPackageName().equals(getPackageName())) enabled = true;
-                      if (!enabled) startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
-                      else if (imm != null) imm.showInputMethodPicker();
-                      finish();
-                  }
-              }
-
-              public static class OmniBoardPlugin extends GodotPlugin {
-                  public static InputConnection activeInputConnection = null;
-                  public static OmniBoardIMEService imeService = null;
-                  public OmniBoardPlugin(Godot g) { super(g); }
-                  @Override public String getPluginName() { return "OmniBoardIME"; }
-                  @UsedByGodot public void commitText(String t) { if (activeInputConnection != null) activeInputConnection.commitText(t, 1); }
-                  @UsedByGodot public void deleteSurroundingText(int b, int a) {
-                      if (activeInputConnection == null) return;
-                      CharSequence s = activeInputConnection.getSelectedText(0);
-                      if (s != null && s.length() > 0) activeInputConnection.commitText("", 1);
-                      else activeInputConnection.deleteSurroundingText(b, a);
-                  }
-                  @UsedByGodot public void sendEnter() {
-                      if (activeInputConnection == null) return;
-                      activeInputConnection.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
-                      activeInputConnection.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
-                  }
-                  @UsedByGodot public void moveCursor(int o) {
-                      if (activeInputConnection == null) return;
-                      int k = (o < 0) ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
-                      for (int i = 0; i < Math.abs(o); i++) {
-                          activeInputConnection.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, k));
-                          activeInputConnection.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, k));
+          public class SetupActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                  boolean enabled = false;
+                  if (imm != null) {
+                      for (InputMethodInfo info : imm.getEnabledInputMethodList()) {
+                          if (info.getPackageName().equals(getPackageName())) {
+                              enabled = true;
+                              break;
+                          }
                       }
                   }
-                  @UsedByGodot public void setKeyboardHeight(int h) { if (imeService != null) imeService.updateWindowHeight(h); }
+                  if (!enabled) {
+                      startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+                  } else if (imm != null) {
+                      imm.showInputMethodPicker();
+                  }
+                  finish();
               }
-
-              @Override public void onCreate() { super.onCreate(); OmniBoardPlugin.imeService = this; godotInstance = new Godot(this); }
-              @Override public View onCreateInputView() {
-                  FrameLayout r = new FrameLayout(this);
-                  r.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 540));
-                  container = r;
-                  if (godotInstance != null) { View v = godotInstance.onCreateView(getLayoutInflater(), r, null); if (v != null) r.addView(v); }
-                  return r;
-              }
-              public void updateWindowHeight(final int h) {
-                  if (container != null) container.post(() -> {
-                      if (container.getLayoutParams() != null) { container.getLayoutParams().height = h; container.setLayoutParams(container.getLayoutParams()); }
-                      if (getWindow() != null && getWindow().getWindow() != null) getWindow().getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, h);
-                  });
-              }
-              @Override public void onStartInput(EditorInfo a, boolean r) { super.onStartInput(a, r); OmniBoardPlugin.activeInputConnection = getCurrentInputConnection(); }
-              @Override public void onStartInputView(EditorInfo i, boolean r) { super.onStartInputView(i, r); OmniBoardPlugin.activeInputConnection = getCurrentInputConnection(); if (godotInstance != null) godotInstance.onResume(); }
-              @Override public void onFinishInputView(boolean f) { super.onFinishInputView(f); if (godotInstance != null) godotInstance.onPause(); }
-              @Override public void onDestroy() { OmniBoardPlugin.activeInputConnection = null; OmniBoardPlugin.imeService = null; if (godotInstance != null) godotInstance.onDestroy(); super.onDestroy(); }
-              @Override public Activity getActivity() { return null; }
-              @Override public Godot getGodot() { return godotInstance; }
-              @Override public Set<GodotPlugin> getHostPlugins(Godot g) { return Collections.singleton(new OmniBoardPlugin(g)); }
           }
           EOF
 
-          mkdir -p android/build/res/xml
-          cat << 'EOF' > android/build/res/xml/method.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <input-method xmlns:android="http://schemas.android.com/apk/res/android" android:supportsSwitchingToNextInputMethod="true" />
+          # 6. OmniBoardService.java (Complete Native Hybrid Keyboard: 8-Way Swipes + UnicodePad + U+ Search + 6 Layouts + Inline Settings)
+          cat << 'EOF' > app/src/main/java/com/omniboard/ime/OmniBoardService.java
+          package com.omniboard.ime;
+
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.inputmethodservice.InputMethodService;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.inputmethod.InputConnection;
+
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          public class OmniBoardService extends InputMethodService {
+
+              @Override
+              public View onCreateInputView() {
+                  return new OmniBoardView(this);
+              }
+
+              class OmniBoardView extends View {
+                  // Modes: 0 = Keyboard, 1 = UnicodePad + U+ Hex, 2 = Inline Settings
+                  private int mode = 0;
+                  private boolean shifted = false;
+                  private boolean capsLock = false;
+                  private long lastShiftTap = 0;
+
+                  // Config
+                  private int kbHeightDp = 280;
+                  private float swipeThresholdDp = 20f;
+                  private int hapticMs = 15;
+                  private boolean showSublabels = true;
+                  private List<String> enabledLangs = new ArrayList<>(Arrays.asList("EN", "HE", "BS", "CYR", "GR", "SCI"));
+                  private String activeLang = "EN";
+
+                  // Unicode Browser State
+                  private int selectedBlockIdx = 0;
+                  private String hexQuery = "";
+                  private float uniScrollY = 0f;
+                  private float lastTouchY = 0f;
+                  private boolean isScrollingUni = false;
+                  private List<String> favorites = new ArrayList<>(Arrays.asList("★", "✓", "→", "₪", "€", "λ", "π", "∞", "∫", "≈", "≠", "≤", "≥", "√", "¯\\_(ツ)_/¯"));
+                  private List<String> recents = new ArrayList<>();
+
+                  // Active Touch Tracking
+                  private int activeRow = -1, activeCol = -1, activeZone = 0;
+                  private float startX = 0f, startY = 0f;
+
+                  // Paints
+                  private final Paint bgPaint = new Paint();
+                  private final Paint keyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint keyPressedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint keyShiftPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint mainTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint subTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint subActivePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint barTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                  private final SharedPreferences prefs;
+                  private final Vibrator vibrator;
+                  private final float density;
+
+                  // Zone offsets: [0:Center, 1:NW, 2:N, 3:NE, 4:W, 5:E, 6:SW, 7:S, 8:SE]
+                  private final float[][] ZONE_POS = {
+                      {0.50f, 0.54f}, {0.18f, 0.24f}, {0.50f, 0.22f}, {0.82f, 0.24f},
+                      {0.15f, 0.54f}, {0.85f, 0.54f}, {0.18f, 0.84f}, {0.50f, 0.86f}, {0.82f, 0.84f}
+                  };
+
+                  private final Map<String, String[][][]> LAYOUTS = new LinkedHashMap<>();
+                  private final Map<String, String> LANG_NAMES = new LinkedHashMap<>();
+
+                  private final Object[][] UNI_BLOCKS = {
+                      {"Favorites ★", -1, -1},
+                      {"Recent ↺", -2, -2},
+                      {"Math Operators", 0x2200, 0x22FF},
+                      {"Greek & Coptic", 0x0370, 0x03FF},
+                      {"Hebrew + Niqqud", 0x0590, 0x05FF},
+                      {"Cyrillic", 0x0400, 0x04FF},
+                      {"Arrows", 0x2190, 0x21FF},
+                      {"Superscripts/Sub", 0x2070, 0x209F},
+                      {"Letterlike (ℝℂℕ)", 0x2100, 0x214F},
+                      {"Geometric Shapes", 0x25A0, 0x25FF},
+                      {"Box Drawing", 0x2500, 0x257F},
+                      {"Misc Technical", 0x2300, 0x23FF},
+                      {"Misc Symbols", 0x2600, 0x26FF},
+                      {"Dingbats", 0x2700, 0x27BF},
+                      {"Braille", 0x2800, 0x28FF},
+                      {"Currency", 0x20A0, 0x20CF},
+                      {"Emoticons", 0x1F600, 0x1F64F}
+                  };
+
+                  public OmniBoardView(Context ctx) {
+                      super(ctx);
+                      density = getResources().getDisplayMetrics().density;
+                      prefs = ctx.getSharedPreferences("omniboard_prefs", Context.MODE_PRIVATE);
+                      vibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+
+                      bgPaint.setColor(Color.parseColor("#121316"));
+                      keyPaint.setColor(Color.parseColor("#1E2026"));
+                      keyPressedPaint.setColor(Color.parseColor("#5E81AC"));
+                      keyShiftPaint.setColor(Color.parseColor("#4C566A"));
+                      barPaint.setColor(Color.parseColor("#252830"));
+
+                      mainTextPaint.setColor(Color.WHITE);
+                      mainTextPaint.setTextAlign(Paint.Align.CENTER);
+
+                      subTextPaint.setColor(Color.parseColor("#9AA5B1"));
+                      subTextPaint.setTextAlign(Paint.Align.CENTER);
+
+                      subActivePaint.setColor(Color.parseColor("#A3BE8C"));
+                      subActivePaint.setTextAlign(Paint.Align.CENTER);
+                      subActivePaint.setFakeBoldText(true);
+
+                      barTextPaint.setColor(Color.parseColor("#ECEFF4"));
+                      barTextPaint.setTextAlign(Paint.Align.CENTER);
+
+                      initLayouts();
+                      loadPrefs();
+                  }
+
+                  private void loadPrefs() {
+                      kbHeightDp = prefs.getInt("height", 280);
+                      swipeThresholdDp = prefs.getFloat("swipe", 20f);
+                      hapticMs = prefs.getInt("haptic", 15);
+                      showSublabels = prefs.getBoolean("sublabels", true);
+                      activeLang = prefs.getString("activeLang", "EN");
+                      String savedLangs = prefs.getString("enabledLangs", "EN,HE,BS,CYR,GR,SCI");
+                      enabledLangs = new ArrayList<>(Arrays.asList(savedLangs.split(",")));
+                      if (enabledLangs.isEmpty() || enabledLangs.get(0).isEmpty()) {
+                          enabledLangs = new ArrayList<>(Arrays.asList("EN"));
+                      }
+                      if (!enabledLangs.contains(activeLang)) activeLang = enabledLangs.get(0);
+                  }
+
+                  private void savePrefs() {
+                      prefs.edit()
+                          .putInt("height", kbHeightDp)
+                          .putFloat("swipe", swipeThresholdDp)
+                          .putInt("haptic", hapticMs)
+                          .putBoolean("sublabels", showSublabels)
+                          .putString("activeLang", activeLang)
+                          .putString("enabledLangs", String.join(",", enabledLangs))
+                          .apply();
+                  }
+
+                  private void initLayouts() {
+                      LANG_NAMES.put("EN", "English");
+                      LAYOUTS.put("EN", new String[][][]{
+                          {{"q","1","~","","","","","",""},{"w","2","@","","","","","",""},{"e","3","#","€","","","","",""},{"r","4","$","","","","","",""},{"t","5","%","","","","","",""},{"y","6","^","","","","","",""},{"u","7","&","ü","","","","",""},{"i","8","*","∞","","","","",""},{"o","9","(","°","","","","",""},{"p","0",")","π","","","","",""}},
+                          {{"a","!","`","ä","","","","",""},{"s","§","\\","ß","","","","",""},{"d","$","|","°","","","","",""},{"f","[","{","","","","","",""},{"g","]","}","","","","","",""},{"h","<","«","","","","","",""},{"j",">","»","","","","","",""},{"k","'","\"","","","","","",""},{"l",";",":","λ","","","","",""}},
+                          {{"⇧"},{"z","=","≠","","","","","",""},{"x","+","×","","","","","",""},{"c","-","—","©","","","","",""},{"v","_","✓","","","","","",""},{"b","/","?","","","","","",""},{"n",",","!","ñ","","","","",""},{"m",".","…","µ","","","","",""},{"⌫"}}
+                      });
+
+                      LANG_NAMES.put("HE", "עברית");
+                      LAYOUTS.put("HE", new String[][][]{
+                          {{"/","1","~","׳","","","","",""},{"'","2","@","״","","","","",""},{"ק","3","#","ָ","","","","",""},{"ר","4","₪","ַ","","","","",""},{"א","5","%","ְ","","","","",""},{"ט","6","^","ֹ","","","","",""},{"ו","7","&","ּ","","","","",""},{"ן","8","*","ֻ","","","","",""},{"ם","9",")","ֵ","","","","",""},{"פ","0","(","ֶ","","","","",""}},
+                          {{"ש","!","`","ִ","","","","",""},{"ד","§","\\","","","","","",""},{"ג","₪","|","","","","","",""},{"כ","]","}","","","","","",""},{"ע","[","{","","","","","",""},{"י",">","»","","","","","",""},{"ח","<","«","","","","","",""},{"ל","\"","'","","","","","",""},{"ך",":",";","","","","","",""},{"ף","-","—","","","","","",""}},
+                          {{"ז","=","≠","","","","","",""},{"ס","+","×","","","","","",""},{"ב","_","✓","","","","","",""},{"ה","/","?","","","","","",""},{"נ",",","!","","","","","",""},{"מ",".","…","","","","","",""},{"צ","׳","","","","","","",""},{"ת","״","","","","","","",""},{"ץ","₪","","","","","","",""},{"⌫"}}
+                      });
+
+                      LANG_NAMES.put("BS", "Bosanski");
+                      LAYOUTS.put("BS", new String[][][]{
+                          {{"q","1","~","","","","","",""},{"w","2","@","","","","","",""},{"e","3","#","€","","","","",""},{"r","4","$","","","","","",""},{"t","5","%","","","","","",""},{"z","6","^","","","","","",""},{"u","7","&","","","","","",""},{"i","8","*","","","","","",""},{"o","9","(","°","","","","",""},{"p","0",")","","","","","",""},{"š","[","{","","","","","",""},{"đ","]","}","","","","","",""}},
+                          {{"a","!","`","","","","","",""},{"s","§","\\","","","","","",""},{"d","dž","|","Dž","","","","",""},{"f","[","{","","","","","",""},{"g","]","}","","","","","",""},{"h","<","«","","","","","",""},{"j",">","»","","","","","",""},{"k","'","\"","","","","","",""},{"l","lj",":","Lj","","","","",""},{"č",";","\"","","","","","",""},{"ć","'","?","","","","","",""},{"ž","-","—","","","","","",""}},
+                          {{"⇧"},{"y","=","≠","","","","","",""},{"x","+","×","","","","","",""},{"c","-","—","©","","","","",""},{"v","_","✓","","","","","",""},{"b","/","?","","","","","",""},{"n","nj","!","Nj","","","","",""},{"m",".","…","","","","","",""},{"⌫"}}
+                      });
+
+                      LANG_NAMES.put("CYR", "Ћирилица");
+                      LAYOUTS.put("CYR", new String[][][]{
+                          {{"љ","1","~","","","","","",""},{"њ","2","@","","","","","",""},{"е","3","#","€","","","","",""},{"р","4","$","","","","","",""},{"т","5","%","","","","","",""},{"з","6","^","","","","","",""},{"у","7","&","","","","","",""},{"и","8","*","","","","","",""},{"о","9","(","","","","","",""},{"п","0",")","","","","","",""},{"ш","[","{","","","","","",""},{"ђ","]","}","","","","","",""}},
+                          {{"а","!","`","","","","","",""},{"с","§","\\","","","","","",""},{"д","$","|","","","","","",""},{"ф","[","{","","","","","",""},{"г","]","}","","","","","",""},{"х","<","«","","","","","",""},{"ј",">","»","","","","","",""},{"к","'","\"","","","","","",""},{"л",";",":","","","","","",""},{"ч","\"","?","","","","","",""},{"ћ","'","!","","","","","",""},{"ж","-","—","","","","","",""}},
+                          {{"⇧"},{"џ","=","≠","","","","","",""},{"ц","+","×","","","","","",""},{"в","-","—","","","","","",""},{"б","_","✓","","","","","",""},{"н","/","?","","","","","",""},{"м",",","!","","","","","",""},{"⌫"}}
+                      });
+
+                      LANG_NAMES.put("GR", "Ελληνικά");
+                      LAYOUTS.put("GR", new String[][][]{
+                          {{"ς","1",";","","","","","",""},{"ε","2","@","έ","","","","",""},{"ρ","3","#","€","","","","",""},{"τ","4","$","","","","","",""},{"υ","5","%","ύ","ϋ","ΰ","","",""},{"θ","6","^","","","","","",""},{"ι","7","&","ί","ϊ","ΐ","","",""},{"ο","8","*","ό","","","","",""},{"π","9","(","","","","","",""},{"«","0",")","»","","","","",""}},
+                          {{"α","!","`","ά","","","","",""},{"σ","§","\\","ς","","","","",""},{"δ","$","|","∆","","","","",""},{"φ","[","{","","","","","",""},{"γ","]","}","","","","","",""},{"η","<","«","ή","","","","",""},{"ξ",">","»","","","","","",""},{"κ","'","\"","","","","","",""},{"λ","·",":","","","","","",""}},
+                          {{"⇧"},{"ζ","=","≠","","","","","",""},{"χ","+","×","","","","","",""},{"ψ","-","—","","","","","",""},{"ω","_","✓","ώ","","","","",""},{"β","/","?","","","","","",""},{"ν",",","!","","","","","",""},{"μ",".","…","µ","","","","",""},{"⌫"}}
+                      });
+
+                      LANG_NAMES.put("SCI", "Math ∑π");
+                      LAYOUTS.put("SCI", new String[][][]{
+                          {{"∀","¬","1","⊤","⊥","⊢","⊨","",""},{"∃","∄","2","∴","∵","","","",""},{"∈","∉","3","∋","∌","","","",""},{"⊂","⊆","4","⊃","⊇","⊄","∅","",""},{"∪","∩","5","∖","⊕","⊗","","",""},{"∫","∬","6","∭","∮","∯","","",""},{"∂","∇","7","∆","∑","∏","","",""},{"°","′","8","″","∠","⊥","∥","",""},{"(","[","9","{","⟨","⌊","⌈","",""},{")","]","0","}","⟩","⌋","⌉","",""}},
+                          {{"≈","≡","!","≢","≅","∼","∝","",""},{"≠","=","|","≔","≝","≜","","",""},{"≤","<","≪","≲","≺","≼","","",""},{"≥",">","≫","≳","≻","≽","","",""},{"±","∓","+","-","⊕","⊖","","",""},{"×","⋅","*","⊗","∗","∘","","",""},{"÷","/","%","∣","∤","∶","","",""},{"√","∛","^","∜","ⁿ","log","ln","",""},{"∞","ℵ","∅","ℝ","ℂ","ℕ","ℤ","ℚ",""},{"π","ℯ","ℏ","φ","θ","λ","μ","Ω","σ"}},
+                          {{"²","⁰","¹","³","⁴","⁵","⁶","⁷","⁸"},{"³","⁹","⁺","⁻","⁼","⁽","⁾","ⁱ","ⁿ"},{"₀","₁","₂","₃","₄","₅","₆","₇","₈"},{"₁","₉","₊","₋","₌","₍","₎","ₓ","ₙ"},{"→","←","↑","↓","↔","↦","↪","⟶",""},{"⇒","⇐","⇑","⇓","⇔","⟺","⟹","⟸",""},{"†","‡","§","¶","‰","‱","℃","℉","Å"},{"⌫"}}
+                      });
+                  }
+
+                  @Override
+                  protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                      int w = MeasureSpec.getSize(widthMeasureSpec);
+                      int h = (int) (kbHeightDp * density);
+                      setMeasuredDimension(w, h);
+                  }
+
+                  private float getToolbarHeight() { return 36f * density; }
+
+                  private String[][][] getFullRows() {
+                      String[][][] base = LAYOUTS.get(activeLang);
+                      if (base == null) base = LAYOUTS.get("EN");
+                      String[][][] full = new String[base.length + 1][][];
+                      System.arraycopy(base, 0, full, 0, base.length);
+                      full[base.length] = new String[][]{
+                          {"Ω","★","π","→","∫","√","","",""},
+                          {"🌐"},
+                          {",",";","<","«","≈","≠","","",""},
+                          {activeLang,"","🌐","","←","→","","",""},
+                          {".",":",">","»","?","!","≤","≥",""},
+                          {"⏎"}
+                      };
+                      return full;
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      float w = getWidth();
+                      float h = getHeight();
+                      float tbH = getToolbarHeight();
+                      c.drawRect(0, 0, w, h, bgPaint);
+
+                      // Top Navigation Bar (Always accessible inside keyboard - Family Link safe)
+                      String[] navItems = {"🌐 " + activeLang, "Ω Unicode", "←", "→", "📋", "⚙"};
+                      float navW = w / navItems.length;
+                      float pad = 3f * density;
+                      barTextPaint.setTextSize(13f * density);
+                      for (int i = 0; i < navItems.length; i++) {
+                          RectF r = new RectF(i * navW + pad, pad, (i + 1) * navW - pad, tbH - pad);
+                          boolean isAct = (i == 0 && mode == 0) || (i == 1 && mode == 1) || (i == 5 && mode == 2);
+                          c.drawRoundRect(r, 6f * density, 6f * density, isAct ? keyPressedPaint : barPaint);
+                          c.drawText(navItems[i], r.centerX(), r.centerY() + 4.5f * density, barTextPaint);
+                      }
+
+                      if (mode == 0) drawKeyboard(c, w, h, tbH);
+                      else if (mode == 1) drawUnicodePad(c, w, h, tbH);
+                      else drawInlineSettings(c, w, h, tbH);
+                  }
+
+                  private void drawKeyboard(Canvas c, float w, float h, float topOffset) {
+                      String[][][] rows = getFullRows();
+                      float rowH = (h - topOffset) / rows.length;
+                      float gap = 2.5f * density;
+                      mainTextPaint.setTextSize(19f * density);
+                      subTextPaint.setTextSize(9.5f * density);
+                      subActivePaint.setTextSize(14f * density);
+
+                      for (int r = 0; r < rows.length; r++) {
+                          String[][] row = rows[r];
+                          float totalWeight = 0f;
+                          for (int col = 0; col < row.length; col++) {
+                              totalWeight += getKeyWeight(r, rows.length, row[col][0]);
+                          }
+                          float curX = 0f;
+                          for (int col = 0; col < row.length; col++) {
+                              float kw = (getKeyWeight(r, rows.length, row[col][0]) / totalWeight) * w;
+                              RectF rect = new RectF(curX + gap, topOffset + r * rowH + gap, curX + kw - gap, topOffset + (r + 1) * rowH - gap);
+                              boolean isPressed = (r == activeRow && col == activeCol);
+                              Paint kp = isPressed ? keyPressedPaint : ((row[col][0].equals("⇧") && (shifted || capsLock)) ? keyShiftPaint : keyPaint);
+                              c.drawRoundRect(rect, 7f * density, 7f * density, kp);
+
+                              String centerGlyph = row[col][0];
+                              boolean isSpec = isSpecialKey(centerGlyph);
+                              if (shifted && !isSpec) {
+                                  centerGlyph = centerGlyph.equals("ς") ? "Σ" : centerGlyph.toUpperCase();
+                              }
+                              c.drawText(centerGlyph, rect.centerX(), rect.top + rect.height() * 0.62f, mainTextPaint);
+
+                              if (showSublabels && !isSpec && row[col].length > 1) {
+                                  for (int z = 1; z < Math.min(9, row[col].length); z++) {
+                                      String sub = row[col][z];
+                                      if (sub == null || sub.isEmpty()) continue;
+                                      boolean zSel = isPressed && activeZone == z;
+                                      Paint sp = zSel ? subActivePaint : subTextPaint;
+                                      float sx = rect.left + rect.width() * ZONE_POS[z][0];
+                                      float sy = rect.top + rect.height() * ZONE_POS[z][1] + 3f * density;
+                                      c.drawText(sub, sx, sy, sp);
+                                  }
+                              }
+                              curX += kw;
+                          }
+                      }
+                  }
+
+                  private void drawUnicodePad(Canvas c, float w, float h, float topOffset) {
+                      float ctrlH = 34f * density;
+                      float pad = 4f * density;
+                      barTextPaint.setTextSize(12f * density);
+
+                      // Block Switcher Button + Hex Query Display + Clear Button
+                      RectF blockBtn = new RectF(pad, topOffset + pad, w * 0.48f, topOffset + ctrlH);
+                      c.drawRoundRect(blockBtn, 6f * density, 6f * density, barPaint);
+                      String bTitle = hexQuery.isEmpty() ? ("▾ " + UNI_BLOCKS[selectedBlockIdx][0]) : ("Hex: U+" + hexQuery);
+                      c.drawText(bTitle, blockBtn.centerX(), blockBtn.centerY() + 4f * density, barTextPaint);
+
+                      RectF hexInfo = new RectF(w * 0.50f, topOffset + pad, w * 0.84f, topOffset + ctrlH);
+                      c.drawRoundRect(hexInfo, 6f * density, 6f * density, keyPaint);
+                      c.drawText(hexQuery.isEmpty() ? "Tap Hex Keys Below" : ("Insert U+" + hexQuery), hexInfo.centerX(), hexInfo.centerY() + 4f * density, barTextPaint);
+
+                      RectF clrBtn = new RectF(w * 0.85f, topOffset + pad, w - pad, topOffset + ctrlH);
+                      c.drawRoundRect(clrBtn, 6f * density, 6f * density, keyShiftPaint);
+                      c.drawText("CLR", clrBtn.centerX(), clrBtn.centerY() + 4f * density, barTextPaint);
+
+                      // Built-in Hex Keypad Strip (0-9 A-F) so U+ hex works with zero external keyboard!
+                      float hexBarTop = topOffset + ctrlH + 2f * density;
+                      float hexBarH = 30f * density;
+                      String hexChars = "0123456789ABCDEF";
+                      float hw = w / hexChars.length();
+                      for (int i = 0; i < hexChars.length(); i++) {
+                          RectF hr = new RectF(i * hw + 1.5f * density, hexBarTop, (i + 1) * hw - 1.5f * density, hexBarTop + hexBarH);
+                          c.drawRoundRect(hr, 4f * density, 4f * density, barPaint);
+                          c.drawText(String.valueOf(hexChars.charAt(i)), hr.centerX(), hr.centerY() + 4f * density, barTextPaint);
+                      }
+
+                      // Character Grid
+                      float gridTop = hexBarTop + hexBarH + 4f * density;
+                      c.save();
+                      c.clipRect(0, gridTop, w, h);
+
+                      List<String> chars = getActiveUnicodeList();
+                      int cols = 9;
+                      float cellW = w / cols;
+                      float cellH = 38f * density;
+                      mainTextPaint.setTextSize(18f * density);
+
+                      for (int i = 0; i < chars.size(); i++) {
+                          int r = i / cols;
+                          int col = i % cols;
+                          float top = gridTop + r * cellH - uniScrollY;
+                          if (top + cellH < gridTop || top > h) continue;
+                          RectF cr = new RectF(col * cellW + 2f * density, top + 2f * density, (col + 1) * cellW - 2f * density, top + cellH - 2f * density);
+                          c.drawRoundRect(cr, 5f * density, 5f * density, keyPaint);
+                          c.drawText(chars.get(i), cr.centerX(), cr.centerY() + 6f * density, mainTextPaint);
+                      }
+                      c.restore();
+                  }
+
+                  private List<String> getActiveUnicodeList() {
+                      if (!hexQuery.isEmpty()) {
+                          List<String> res = new ArrayList<>();
+                          try {
+                              int baseCp = Integer.parseInt(hexQuery, 16);
+                              if (baseCp > 0 && baseCp <= 0x10FFFF) {
+                                  res.add(new String(Character.toChars(baseCp)));
+                              }
+                              // Also show block prefix matches if 1-3 hex digits entered
+                              if (hexQuery.length() <= 3) {
+                                  int prefixStart = baseCp << 4;
+                                  for (int i = 0; i < 16; i++) {
+                                      int cp = prefixStart + i;
+                                      if (cp > 0 && cp <= 0x10FFFF) res.add(new String(Character.toChars(cp)));
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+                          return res;
+                      }
+                      int start = (int) UNI_BLOCKS[selectedBlockIdx][1];
+                      int end = (int) UNI_BLOCKS[selectedBlockIdx][2];
+                      if (start == -1) return favorites;
+                      if (start == -2) return recents;
+                      List<String> list = new ArrayList<>();
+                      for (int cp = start; cp <= end; cp++) {
+                          list.add(new String(Character.toChars(cp)));
+                      }
+                      return list;
+                  }
+
+                  private void drawInlineSettings(Canvas c, float w, float h, float topOffset) {
+                      float pad = 6f * density;
+                      float rowH = 36f * density;
+                      barTextPaint.setTextSize(12.5f * density);
+
+                      // Row 1: Language Toggles
+                      String[] allCodes = {"EN", "HE", "BS", "CYR", "GR", "SCI"};
+                      float lw = w / allCodes.length;
+                      for (int i = 0; i < allCodes.length; i++) {
+                          String code = allCodes[i];
+                          boolean on = enabledLangs.contains(code);
+                          RectF r = new RectF(i * lw + pad * 0.5f, topOffset + pad, (i + 1) * lw - pad * 0.5f, topOffset + rowH);
+                          c.drawRoundRect(r, 6f * density, 6f * density, on ? keyPressedPaint : keyPaint);
+                          c.drawText((on ? "✓ " : "") + LANG_NAMES.get(code), r.centerX(), r.centerY() + 4f * density, barTextPaint);
+                      }
+
+                      // Row 2: Height - / +
+                      float y2 = topOffset + rowH + pad * 2;
+                      drawStepperRow(c, w, y2, rowH, "Height: " + kbHeightDp + "dp");
+
+                      // Row 3: Swipe Sensitivity - / +
+                      float y3 = y2 + rowH + pad;
+                      drawStepperRow(c, w, y3, rowH, "Swipe Dist: " + (int) swipeThresholdDp + "dp");
+
+                      // Row 4: Sublabels Toggle & Done Button
+                      float y4 = y3 + rowH + pad;
+                      RectF subBtn = new RectF(pad, y4, w * 0.55f, y4 + rowH);
+                      c.drawRoundRect(subBtn, 6f * density, 6f * density, showSublabels ? keyPressedPaint : keyPaint);
+                      c.drawText("Corner Labels: " + (showSublabels ? "ON" : "OFF"), subBtn.centerX(), subBtn.centerY() + 4f * density, barTextPaint);
+
+                      RectF doneBtn = new RectF(w * 0.58f, y4, w - pad, y4 + rowH);
+                      c.drawRoundRect(doneBtn, 6f * density, 6f * density, keyShiftPaint);
+                      c.drawText("✓ Done", doneBtn.centerX(), doneBtn.centerY() + 4f * density, barTextPaint);
+                  }
+
+                  private void drawStepperRow(Canvas c, float w, float y, float rowH, String label) {
+                      float pad = 6f * density;
+                      RectF minus = new RectF(pad, y, w * 0.25f, y + rowH);
+                      RectF mid = new RectF(w * 0.27f, y, w * 0.73f, y + rowH);
+                      RectF plus = new RectF(w * 0.75f, y, w - pad, y + rowH);
+                      c.drawRoundRect(minus, 6f * density, 6f * density, keyPaint);
+                      c.drawRoundRect(mid, 6f * density, 6f * density, barPaint);
+                      c.drawRoundRect(plus, 6f * density, 6f * density, keyPaint);
+                      c.drawText("−", minus.centerX(), minus.centerY() + 4f * density, barTextPaint);
+                      c.drawText(label, mid.centerX(), mid.centerY() + 4f * density, barTextPaint);
+                      c.drawText("+", plus.centerX(), plus.centerY() + 4f * density, barTextPaint);
+                  }
+
+                  private float getKeyWeight(int r, int totalRows, String label) {
+                      if (r == totalRows - 1) {
+                          if (label.equals(activeLang)) return 4.0f;
+                          if (label.equals("⏎")) return 1.4f;
+                          if (label.equals("Ω") || label.equals("🌐")) return 1.15f;
+                          return 0.9f;
+                      }
+                      if (label.equals("⇧") || label.equals("⌫")) return 1.4f;
+                      return 1.0f;
+                  }
+
+                  private boolean isSpecialKey(String s) {
+                      return s.equals("⇧") || s.equals("⌫") || s.equals("⏎") || s.equals("🌐") || s.equals("Ω") || s.equals(activeLang);
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent ev) {
+                      float x = ev.getX();
+                      float y = ev.getY();
+                      float w = getWidth();
+                      float h = getHeight();
+                      float tbH = getToolbarHeight();
+
+                      if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                          // Top Toolbar Tap
+                          if (y < tbH) {
+                              int idx = (int) (x / (w / 6f));
+                              vibrate();
+                              if (idx == 0) {
+                                  if (mode != 0) mode = 0;
+                                  else cycleLanguage();
+                              } else if (idx == 1) {
+                                  mode = (mode == 1) ? 0 : 1;
+                                  uniScrollY = 0f;
+                              } else if (idx == 2) {
+                                  moveCursor(-1);
+                              } else if (idx == 3) {
+                                  moveCursor(1);
+                              } else if (idx == 4) {
+                                  pasteClipboard();
+                              } else if (idx == 5) {
+                                  mode = (mode == 2) ? 0 : 2;
+                              }
+                              invalidate();
+                              return true;
+                          }
+
+                          if (mode == 0) {
+                              startX = x; startY = y;
+                              locateKey(x, y, w, h, tbH);
+                              activeZone = 0;
+                              vibrate();
+                              invalidate();
+                          } else if (mode == 1) {
+                              handleUnicodeTouchDown(x, y, w, h, tbH);
+                          } else if (mode == 2) {
+                              handleSettingsTouch(x, y, w, tbH);
+                          }
+                          return true;
+                      }
+
+                      if (ev.getAction() == MotionEvent.ACTION_MOVE) {
+                          if (mode == 0 && activeRow >= 0 && activeCol >= 0) {
+                              float dx = x - startX;
+                              float dy = y - startY;
+                              float dist = (float) Math.hypot(dx, dy);
+                              int nz = 0;
+                              if (dist >= swipeThresholdDp * density) {
+                                  double deg = Math.toDegrees(Math.atan2(dy, dx));
+                                  if (deg >= -22.5 && deg < 22.5) nz = 5;
+                                  else if (deg >= 22.5 && deg < 67.5) nz = 8;
+                                  else if (deg >= 67.5 && deg < 112.5) nz = 7;
+                                  else if (deg >= 112.5 && deg < 157.5) nz = 6;
+                                  else if (deg >= 157.5 || deg < -157.5) nz = 4;
+                                  else if (deg >= -157.5 && deg < -112.5) nz = 1;
+                                  else if (deg >= -112.5 && deg < -67.5) nz = 2;
+                                  else nz = 3;
+
+                                  String[][][] rows = getFullRows();
+                                  String[] keyDef = rows[activeRow][activeCol];
+                                  if (nz >= keyDef.length || keyDef[nz] == null || keyDef[nz].isEmpty()) nz = 0;
+                              }
+                              if (nz != activeZone) {
+                                  activeZone = nz;
+                                  vibrate();
+                                  invalidate();
+                              }
+                          } else if (mode == 1 && isScrollingUni) {
+                              uniScrollY = Math.max(0f, uniScrollY - (y - lastTouchY));
+                              lastTouchY = y;
+                              invalidate();
+                          }
+                          return true;
+                      }
+
+                      if (ev.getAction() == MotionEvent.ACTION_UP || ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                          if (mode == 0 && activeRow >= 0 && activeCol >= 0) {
+                              String[][][] rows = getFullRows();
+                              String[] keyDef = rows[activeRow][activeCol];
+                              String out = (activeZone < keyDef.length && keyDef[activeZone] != null && !keyDef[activeZone].isEmpty())
+                                  ? keyDef[activeZone] : keyDef[0];
+                              commitKeyOutput(out, isSpecialKey(keyDef[0]));
+                          } else if (mode == 1 && isScrollingUni && Math.abs(y - startY) < 10f * density) {
+                              handleUnicodeCellTap(x, y, w, tbH);
+                          }
+                          activeRow = -1; activeCol = -1; activeZone = 0;
+                          isScrollingUni = false;
+                          invalidate();
+                          return true;
+                      }
+                      return super.onTouchEvent(ev);
+                  }
+
+                  private void locateKey(float x, float y, float w, float h, float topOffset) {
+                      String[][][] rows = getFullRows();
+                      float rowH = (h - topOffset) / rows.length;
+                      int r = Math.min(rows.length - 1, Math.max(0, (int) ((y - topOffset) / rowH)));
+                      String[][] row = rows[r];
+                      float totalWeight = 0f;
+                      for (String[] kd : row) totalWeight += getKeyWeight(r, rows.length, kd[0]);
+                      float curX = 0f;
+                      for (int c = 0; c < row.length; c++) {
+                          float kw = (getKeyWeight(r, rows.length, row[c][0]) / totalWeight) * w;
+                          if (x >= curX && x <= curX + kw) {
+                              activeRow = r;
+                              activeCol = c;
+                              return;
+                          }
+                          curX += kw;
+                      }
+                  }
+
+                  private void commitKeyOutput(String out, boolean isSpec) {
+                      InputConnection ic = getCurrentInputConnection();
+                      if (out.equals(activeLang)) {
+                          if (ic != null) ic.commitText(" ", 1);
+                          return;
+                      }
+                      if (out.equals("🌐")) { cycleLanguage(); return; }
+                      if (out.equals("Ω")) { mode = 1; uniScrollY = 0f; return; }
+                      if (out.equals("⌫")) {
+                          if (ic != null) {
+                              CharSequence sel = ic.getSelectedText(0);
+                              if (sel != null && sel.length() > 0) ic.commitText("", 1);
+                              else ic.deleteSurroundingText(1, 0);
+                          }
+                          return;
+                      }
+                      if (out.equals("⏎")) {
+                          if (ic != null) {
+                              ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+                              ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+                          }
+                          return;
+                      }
+                      if (out.equals("←")) { moveCursor(-1); return; }
+                      if (out.equals("→")) { moveCursor(1); return; }
+                      if (out.equals("⇧")) {
+                          long now = System.currentTimeMillis();
+                          if (now - lastShiftTap < 320) {
+                              capsLock = !capsLock;
+                              shifted = capsLock;
+                          } else {
+                              capsLock = false;
+                              shifted = !shifted;
+                          }
+                          lastShiftTap = now;
+                          return;
+                      }
+                      if (shifted && !isSpec) {
+                          out = out.equals("ς") ? "Σ" : out.toUpperCase();
+                      }
+                      if (ic != null) ic.commitText(out, 1);
+                      if (shifted && !capsLock) shifted = false;
+                  }
+
+                  private void handleUnicodeTouchDown(float x, float y, float w, float h, float topOffset) {
+                      float ctrlH = 34f * density;
+                      float hexBarTop = topOffset + ctrlH + 2f * density;
+                      float hexBarH = 30f * density;
+                      float gridTop = hexBarTop + hexBarH + 4f * density;
+
+                      if (y < hexBarTop) {
+                          vibrate();
+                          if (x < w * 0.49f) {
+                              hexQuery = "";
+                              selectedBlockIdx = (selectedBlockIdx + 1) % UNI_BLOCKS.length;
+                              uniScrollY = 0f;
+                          } else if (x > w * 0.85f) {
+                              hexQuery = "";
+                          } else if (!hexQuery.isEmpty()) {
+                              try {
+                                  int cp = Integer.parseInt(hexQuery, 16);
+                                  if (cp > 0 && cp <= 0x10FFFF) insertUniChar(new String(Character.toChars(cp)));
+                              } catch (Exception ignored) {}
+                          }
+                          invalidate();
+                      } else if (y < gridTop) {
+                          vibrate();
+                          String hexChars = "0123456789ABCDEF";
+                          int idx = Math.min(15, Math.max(0, (int) (x / (w / 16f))));
+                          if (hexQuery.length() < 6) hexQuery += hexChars.charAt(idx);
+                          uniScrollY = 0f;
+                          invalidate();
+                      } else {
+                          startY = y;
+                          lastTouchY = y;
+                          isScrollingUni = true;
+                      }
+                  }
+
+                  private void handleUnicodeCellTap(float x, float y, float w, float topOffset) {
+                      float gridTop = topOffset + 34f * density + 30f * density + 6f * density;
+                      int cols = 9;
+                      float cellW = w / cols;
+                      float cellH = 38f * density;
+                      int col = Math.min(cols - 1, Math.max(0, (int) (x / cellW)));
+                      int row = (int) ((y - gridTop + uniScrollY) / cellH);
+                      int idx = row * cols + col;
+                      List<String> chars = getActiveUnicodeList();
+                      if (idx >= 0 && idx < chars.size()) {
+                          vibrate();
+                          insertUniChar(chars.get(idx));
+                      }
+                  }
+
+                  private void insertUniChar(String ch) {
+                      InputConnection ic = getCurrentInputConnection();
+                      if (ic != null) ic.commitText(ch, 1);
+                      recents.remove(ch);
+                      recents.add(0, ch);
+                      if (recents.size() > 36) recents.remove(recents.size() - 1);
+                  }
+
+                  private void handleSettingsTouch(float x, float y, float w, float topOffset) {
+                      float pad = 6f * density;
+                      float rowH = 36f * density;
+                      float y2 = topOffset + rowH + pad * 2;
+                      float y3 = y2 + rowH + pad;
+                      float y4 = y3 + rowH + pad;
+                      vibrate();
+
+                      if (y < y2) {
+                          String[] allCodes = {"EN", "HE", "BS", "CYR", "GR", "SCI"};
+                          int idx = Math.min(allCodes.length - 1, Math.max(0, (int) (x / (w / allCodes.length))));
+                          String code = allCodes[idx];
+                          if (enabledLangs.contains(code) && enabledLangs.size() > 1) {
+                              enabledLangs.remove(code);
+                              if (activeLang.equals(code)) activeLang = enabledLangs.get(0);
+                          } else if (!enabledLangs.contains(code)) {
+                              enabledLangs.add(code);
+                          }
+                      } else if (y < y3) {
+                          if (x < w * 0.26f) kbHeightDp = Math.max(200, kbHeightDp - 15);
+                          else if (x > w * 0.74f) kbHeightDp = Math.min(420, kbHeightDp + 15);
+                          requestLayout();
+                      } else if (y < y4) {
+                          if (x < w * 0.26f) swipeThresholdDp = Math.max(10f, swipeThresholdDp - 3f);
+                          else if (x > w * 0.74f) swipeThresholdDp = Math.min(45f, swipeThresholdDp + 3f);
+                      } else {
+                          if (x < w * 0.56f) showSublabels = !showSublabels;
+                          else mode = 0;
+                      }
+                      savePrefs();
+                      invalidate();
+                  }
+
+                  private void cycleLanguage() {
+                      int idx = enabledLangs.indexOf(activeLang);
+                      activeLang = enabledLangs.get((idx + 1) % enabledLangs.size());
+                      savePrefs();
+                  }
+
+                  private void moveCursor(int dir) {
+                      InputConnection ic = getCurrentInputConnection();
+                      if (ic == null) return;
+                      int code = (dir < 0) ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+                      ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+                      ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+                  }
+
+                  private void pasteClipboard() {
+                      ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                      if (cm != null && cm.hasPrimaryClip()) {
+                          ClipData clip = cm.getPrimaryClip();
+                          if (clip != null && clip.getItemCount() > 0) {
+                              CharSequence txt = clip.getItemAt(0).coerceToText(getContext());
+                              InputConnection ic = getCurrentInputConnection();
+                              if (ic != null && txt != null) ic.commitText(txt, 1);
+                          }
+                      }
+                  }
+
+                  private void vibrate() {
+                      if (vibrator != null && hapticMs > 0) {
+                          vibrator.vibrate(VibrationEffect.createOneShot(hapticMs, VibrationEffect.DEFAULT_AMPLITUDE));
+                      }
+                  }
+              }
+          }
           EOF
 
-          python3 -c '
-          p = "android/build/AndroidManifest.xml"
-          s = open(p).read()
-          s = s.replace("<category android:name=\"android.intent.category.LAUNCHER\" />", "")
-          inj = """
-          <activity android:name="com.godot.game.OmniBoardIMEService$SetupTriggerActivity" android:theme="@android:style/Theme.NoDisplay" android:exported="true">
-              <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
-          </activity>
-          <service android:name="com.godot.game.OmniBoardIMEService" android:label="OmniBoard" android:permission="android.permission.BIND_INPUT_METHOD" android:exported="true">
-              <intent-filter><action android:name="android.view.InputMethod" /></intent-filter>
-              <meta-data android:name="android.view.im" android:resource="@xml/method" />
-          </service>
-          <meta-data android:name="org.godotengine.plugin.v2.OmniBoardIME" android:value="com.godot.game.OmniBoardIMEService$OmniBoardPlugin" />
-          </application>"""
-          open(p, "w").write(s.replace("</application>", inj))
-          '
-
-          # 5. Export Debug APK using Ubuntu pre-installed Android SDK
-          mkdir -p build ~/.config/godot
-          cat << EOF > ~/.config/godot/editor_settings-4.3.tres
-          [gd_resource type="EditorSettings" format=3]
-          [resource]
-          export/android/android_sdk_path = "$ANDROID_HOME"
-          export/android/debug_keystore = "/tmp/debug.keystore"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_pass = "android"
-          EOF
-
-          cat << 'EOF' > export_presets.cfg
-          [preset.0]
-          name="Android"
-          platform="Android"
-          runnable=true
-          export_path="build/OmniBoard.apk"
-          [preset.0.options]
-          gradle_build/use_gradle_build=true
-          architectures/arm64-v8a=true
-          package/unique_name="com.omniboard.custom"
-          package/name="OmniBoard"
-          EOF
-
-          "$GODOT_BIN" --headless --import || true
-          "$GODOT_BIN" --headless --export-debug "Android" build/OmniBoard.apk
+          # 7. Compile APK using Gradle
+          gradle wrapper --gradle-version 8.5
+          ./gradlew assembleDebug
 
       - name: Upload OmniBoard APK
         uses: actions/upload-artifact@v4
         with:
           name: OmniBoard-APK
-          path: build/OmniBoard.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
